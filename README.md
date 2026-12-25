@@ -1,4 +1,4 @@
-# Borgor Browser (Rust + Bundled Gecko Edition)
+# Borgor Browser
 
 A modern, self-contained **Rust** desktop web browser built with `eframe`/`egui` and `x11rb`, powered by an official **Mozilla Firefox Gecko** engine bundled directly inside the compiled binary.
 
@@ -18,14 +18,16 @@ A modern, self-contained **Rust** desktop web browser built with `eframe`/`egui`
 | ![Wikipedia rendered with Find-in-Page in Dark Mode](docs/screenshots/03-wikipedia-find-dark.png) | ![Wikipedia Gecko article alongside Browser Settings in Light Mode](docs/screenshots/04-settings-light.png) |
 | *Wikipedia rendering with live Find-in-Page match highlighting* | *Live web rendering alongside the Settings drawer in Light Mode* |
 
-| Firefox Add-ons (`Ctrl+Shift+A`) — Dark Mode | Zero-WebDriver & DevTools (`F12`) — Dark Mode |
+| Gecko Add-ons (`Ctrl+Shift+A`) — Dark Mode | No Automation Flags & DevTools (`F12`) — Dark Mode |
 |---|---|
-| ![addons.mozilla.org with Firefox Add-ons Drawer in Dark Mode](docs/screenshots/05-addons-dark.png) | ![Zero WebDriver check and Gecko DevTools Inspector in Dark Mode](docs/screenshots/06-devtools-telemetry-dark.png) |
+| ![addons.mozilla.org with Gecko Add-ons Drawer in Dark Mode](docs/screenshots/05-addons-dark.png) | ![Zero WebDriver check and Gecko DevTools Inspector in Dark Mode](docs/screenshots/06-devtools-telemetry-dark.png) |
 | *AMO store and extension manager sidebar* | *`navigator.webdriver === false`, native UA, and docked Gecko Inspector* |
+
+Screenshot notes: web pages are rendered by the bundled, unmodified Firefox runtime. Wikipedia content is available under CC BY-SA; see wikipedia.org for attribution details. Mozilla, Firefox and Gecko are trademarks of the Mozilla Foundation in the U.S. and other countries.
 
 ## Architecture
 
-- **Rust Frontend ([`src/app.rs`](src/app.rs), [`src/icons.rs`](src/icons.rs), [`src/main.rs`](src/main.rs))**: Clean dark/light desktop browser shell with custom vector icons, rounded omnibox with placeholders, multi-tab strip, closed-tab stack, Find-in-Page bar, and collapsible side drawer (Bookmarks, History, Downloads, Firefox Add-ons, Settings).
+- **Rust Frontend ([`src/app.rs`](src/app.rs), [`src/icons.rs`](src/icons.rs), [`src/main.rs`](src/main.rs))**: Clean dark/light desktop browser shell with custom vector icons, rounded omnibox with placeholders, multi-tab strip, closed-tab stack, Find-in-Page bar, and collapsible side drawer (Bookmarks, History, Downloads, Gecko Add-ons, Settings).
 - **Bundled Official Gecko Runtime ([`build.rs`](build.rs), [`src/bundled_gecko.rs`](src/bundled_gecko.rs))**: Embeds the verified official Mozilla Firefox release archive inside the executable at build time (`bundled-gecko` default feature) and unpacks it once on first launch into `~/.local/share/borgor-browser/runtime/` — never falling back to patched automation/Playwright browsers.
 - **Zero-WebDriver AutoConfig IPC ([`src/gecko.rs`](src/gecko.rs), [`src/gecko_ipc.rs`](src/gecko_ipc.rs))**: Controls Gecko natively through Firefox Enterprise AutoConfig (`defaults/pref/autoconfig.js` + `borgor.cfg`) over a tokenized loopback WebSocket bridge without `--marionette`, keeping `navigator.webdriver === false`, Fission, CHIPS, and standard browser security fingerprints intact.
 - **X11 Viewport Embedding & Input Shield ([`src/x11_embed.rs`](src/x11_embed.rs))**: Reparents the Gecko X11 window directly inside the Rust application window, keeps geometry synchronized across resizes, toolbars, and side drawers, and uses an `InputOnly` X11 focus shield so `egui` text boxes reliably receive typing even while the pointer hovers over the web viewport.
@@ -33,9 +35,9 @@ A modern, self-contained **Rust** desktop web browser built with `eframe`/`egui`
 ## Features
 
 - **Real Self-Contained Gecko Engine**: Bundles official Mozilla Firefox `162.0.2` inside `borgor-browser` with static `liblzma` extraction; works out-of-the-box without pre-installed Firefox.
-- **Bot-Check & Turnstile Compatible**: Launches genuine official Firefox without Marionette/WebDriver flags (`navigator.webdriver === false`).
+- **Standard Firefox Fingerprint**: Launches genuine official Firefox without Marionette/WebDriver flags (`navigator.webdriver === false`), instead of an automation-controlled browser.
 - **Modern Start Page & Settings**: Dark/Light-aware Start Page ([`src/start_page.rs`](src/start_page.rs)) and persistent Settings ([`src/settings.rs`](src/settings.rs)) covering search engine selection, homepage, default zoom, pop-up blocker, HTTPS-Only mode, tracking protection, Do Not Track, JavaScript toggle, software WebRender, downloads directory, and one-click clear data.
-- **Firefox Add-ons (`.xpi`)**: Install extensions from local folders/files, URLs, or `addons.mozilla.org`, toggle extensions on/off, open extension options, or uninstall add-ons from the sidebar.
+- **Gecko Add-ons (`.xpi`)**: Install extensions from local folders/files, URLs, or `addons.mozilla.org`, toggle extensions on/off, open extension options, or uninstall add-ons from the sidebar.
 - **Full Browser Keybinds**: Global keyboard shortcuts intercepted seamlessly across both the Rust UI shell and the embedded Gecko web viewport.
 
 ## Install Pre-Built Releases (Linux x86_64)
@@ -109,7 +111,7 @@ cargo run --release
 | `Ctrl+B` / `Ctrl+Shift+O` | Toggle Bookmarks drawer |
 | `Ctrl+H` | Toggle History drawer |
 | `Ctrl+J` | Toggle Downloads drawer |
-| `Ctrl+Shift+A` | Toggle Firefox Add-ons drawer |
+| `Ctrl+Shift+A` | Toggle Gecko Add-ons drawer |
 | `Ctrl+,` | Toggle Settings drawer |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
 | `F11` | Toggle fullscreen |
@@ -128,9 +130,9 @@ xvfb-run -a cargo test
 
 ## Disclaimers
 
-- **No Affiliation or Endorsement**: Borgor Browser is an independent open-source project and is **not affiliated with, endorsed by, or sponsored by the Mozilla Foundation, Mozilla Corporation, or the Firefox project**. Mozilla® and Firefox® are registered trademarks of the Mozilla Foundation. Third-party search providers and quick-launch sites shown on the Start Page or in Settings remain the trademarks of their respective owners.
-- **Separate Licensing of the Bundled Runtime**: Borgor Browser's original Rust codebase, build script, and packaging scripts in this repository are licensed under the **MIT License** ([LICENSE](LICENSE)). Pre-built binaries compiled with the default `bundled-gecko` feature download and embed an unmodified official **Mozilla Firefox / Gecko** release (`162.0.2`), which is governed by the **Mozilla Public License 2.0 (MPL-2.0)** and the accompanying third-party open-source notices distributed inside the extracted runtime directory (`~/.local/share/borgor-browser/runtime/`). Redistribution of bundled binaries must comply with both the MIT License and Mozilla's MPL-2.0 terms.
-- **Anti-Bot & Website Compatibility**: Borgor Browser launches an official Mozilla Firefox binary without `--marionette` or `navigator.webdriver` automation flags; however, individual website behavior, CAPTCHA/challenge outcomes, and anti-abuse checks depend on external site policies, network/IP reputation, and system environment, and are outside this project's control.
+- **No Affiliation or Endorsement**: Borgor Browser is an independent open-source project and is **not affiliated with, endorsed by, or sponsored by the Mozilla Foundation, Mozilla Corporation, or the Firefox project**. Mozilla® and Firefox® are registered trademarks of the Mozilla Foundation. Third-party search providers and quick-launch sites shown on the Start Page or in Settings remain the trademarks of their respective owners. Firefox is a trademark of the Mozilla Foundation in the U.S. and other countries. Mozilla trademarks are used descriptively only, to refer truthfully to the bundled unmodified Firefox runtime; no Mozilla permission or endorsement is claimed. Anyone redistributing pre-built binaries should review Mozilla's Firefox distribution policy at mozilla.org/en-US/foundation/trademarks/distribution-policy/.
+- **Separate Licensing of the Bundled Runtime**: Borgor Browser's original Rust codebase, build script, and packaging scripts in this repository are licensed under the **MIT License** ([LICENSE](LICENSE)). Pre-built binaries compiled with the default `bundled-gecko` feature download and embed an unmodified official **Mozilla Firefox / Gecko** release (`162.0.2`), which is governed by the **Mozilla Public License 2.0 (MPL-2.0)** and the accompanying third-party open-source notices distributed inside the extracted runtime directory (`~/.local/share/borgor-browser/runtime/`). Redistribution of bundled binaries must comply with both the MIT License and Mozilla's MPL-2.0 terms. The bundled Firefox binary itself is not modified; it is configured at runtime through Firefox's official Enterprise AutoConfig mechanism.
+- **Website Compatibility**: Borgor Browser launches an official Mozilla Firefox binary without `--marionette` or `navigator.webdriver` automation flags; however, individual website behavior, CAPTCHA/challenge outcomes, and anti-abuse checks depend on external site policies, network/IP reputation, and system environment, and are outside this project's control.
 - **Software Warranty & Add-ons**: This software is provided **"as is"** without warranty of any kind. Firefox extensions (`.xpi`) installed by the user run with permissions managed by Gecko's Add-on Manager; review extensions carefully before installing them.
 
 ## Attribution & Credits
