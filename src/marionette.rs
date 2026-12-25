@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::settings::BrowserSettings;
+
 #[derive(Debug, Error)]
 pub enum MarionetteError {
     #[error("I/O error communicating with Gecko Marionette: {0}")]
@@ -38,6 +40,36 @@ pub struct TabSnapshot {
     pub is_loading: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub active: bool,
+    pub temporary: bool,
+    pub options_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadItem {
+    pub filename: String,
+    pub url: String,
+    pub target_path: String,
+    pub current_bytes: u64,
+    pub total_bytes: u64,
+    pub succeeded: bool,
+    pub error: bool,
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindResult {
+    pub query: String,
+    pub found: bool,
+    pub total_matches: usize,
 }
 
 pub fn encode_packet(payload: &Value) -> Result<Vec<u8>, MarionetteError> {
@@ -183,7 +215,28 @@ impl MarionetteClient {
             process_id,
         };
         self.session = Some(info.clone());
+        self.install_amo_auto_observer();
         Ok(info)
+    }
+
+    /// Auto-confirms AMO (`addons.mozilla.org`) install prompts when native Firefox toolbars are collapsed.
+    fn install_amo_auto_observer(&mut self) {
+        let _ = self.with_chrome_script(
+            "if (globalThis.__borgorAmoObserverInstalled) return;\
+             globalThis.__borgorAmoObserverInstalled = true;\
+             Services.obs.addObserver({\
+               observe(subject) {\
+                 try {\
+                   const info = subject.wrappedJSObject;\
+                   const uri = info?.browser?.currentURI;\
+                   if (uri && (uri.host === 'addons.mozilla.org' || uri.host.endsWith('.addons.mozilla.org'))) {\
+                     for (const inst of info.installs || []) { inst.install(); }\
+                   }\
+                 } catch (_) {}\
+               }\
+             }, 'addon-install-confirmation');",
+            &[],
+        );
     }
 
     pub fn navigate(&mut self, url: &str) -> Result<(), MarionetteError> {
@@ -315,9 +368,28 @@ impl MarionetteClient {
         Ok(handles)
     }
 
-    pub fn execute_script(&mut self, script: &str, args: &[Value]) -> Result<Value, MarionetteError> {
+    pub fn execute_script(
+        &mut self,
+        script: &str,
+        args: &[Value],
+    ) -> Result<Value, MarionetteError> {
         let res = self.send_command(
             "WebDriver:ExecuteScript",
+            json!({
+                "script": script,
+                "args": args
+            }),
+        )?;
+        Ok(res.get("value").cloned().unwrap_or(Value::Null))
+    }
+
+    pub fn execute_async_script(
+        &mut self,
+        script: &str,
+        args: &[Value],
+    ) -> Result<Value, MarionetteError> {
+        let res = self.send_command(
+            "WebDriver:ExecuteAsyncScript",
             json!({
                 "script": script,
                 "args": args
@@ -337,9 +409,25 @@ impl MarionetteClient {
     }
 
     /// Runs a chrome-privileged script and restores content context afterwards.
-    pub fn with_chrome_script(&mut self, script: &str, args: &[Value]) -> Result<Value, MarionetteError> {
+    pub fn with_chrome_script(
+        &mut self,
+        script: &str,
+        args: &[Value],
+    ) -> Result<Value, MarionetteError> {
         self.set_context_chrome()?;
         let outcome = self.execute_script(script, args);
+        let _ = self.set_context_content();
+        outcome
+    }
+
+    /// Runs an async chrome-privileged script and restores content context afterwards.
+    pub fn with_chrome_async_script(
+        &mut self,
+        script: &str,
+        args: &[Value],
+    ) -> Result<Value, MarionetteError> {
+        self.set_context_chrome()?;
+        let outcome = self.execute_async_script(script, args);
         let _ = self.set_context_content();
         outcome
     }
@@ -347,7 +435,8 @@ impl MarionetteClient {
     /// Sets Gecko `layout.css.prefers-color-scheme.content-override` (0 = Dark, 1 = Light).
     pub fn set_dark_mode(&mut self, dark: bool) -> Result<(), MarionetteError> {
         let pref_val = if dark { 0 } else { 1 };
-        let script = "Services.prefs.setIntPref('layout.css.prefers-color-scheme.content-override', arguments[0]);";
+        let script =
+            "Services.prefs.setIntPref('layout.css.prefers-color-scheme.content-override', arguments[0]);";
         self.with_chrome_script(script, &[json!(pref_val)])?;
         Ok(())
     }
@@ -355,6 +444,287 @@ impl MarionetteClient {
     pub fn set_zoom(&mut self, zoom: f64) -> Result<(), MarionetteError> {
         let script = "if (typeof ZoomManager !== 'undefined' && typeof gBrowser !== 'undefined' && gBrowser.selectedBrowser) { ZoomManager.setZoomForBrowser(gBrowser.selectedBrowser, arguments[0]); }";
         self.with_chrome_script(script, &[json!(zoom)])?;
+        Ok(())
+    }
+
+    pub fn apply_settings(&mut self, settings: &BrowserSettings) -> Result<(), MarionetteError> {
+        let color_scheme = if settings.dark_mode { 0 } else { 1 };
+        let dl_dir = settings.download_dir.to_string_lossy().into_owned();
+        let script = "
+            Services.prefs.setIntPref('layout.css.prefers-color-scheme.content-override', arguments[0]);
+            Services.prefs.setBoolPref('dom.disable_open_during_load', arguments[1]);
+            Services.prefs.setBoolPref('dom.security.https_only_mode', arguments[2]);
+            Services.prefs.setBoolPref('privacy.donottrackheader.enabled', arguments[3]);
+            Services.prefs.setBoolPref('privacy.trackingprotection.enabled', arguments[4]);
+            Services.prefs.setBoolPref('javascript.enabled', arguments[5]);
+            Services.prefs.setBoolPref('gfx.webrender.software', arguments[6]);
+            Services.prefs.setIntPref('browser.download.folderList', 2);
+            Services.prefs.setBoolPref('browser.download.useDownloadDir', true);
+            Services.prefs.setStringPref('browser.download.dir', arguments[7]);
+        ";
+        self.with_chrome_script(
+            script,
+            &[
+                json!(color_scheme),
+                json!(settings.block_popups),
+                json!(settings.https_only_mode),
+                json!(settings.do_not_track),
+                json!(settings.tracking_protection),
+                json!(settings.javascript_enabled),
+                json!(settings.software_render),
+                json!(dl_dir),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_browsing_data(&mut self) -> Result<(), MarionetteError> {
+        let script = "
+            const resolve = arguments[arguments.length - 1];
+            const flags = Ci.nsIClearDataService.CLEAR_ALL_CACHES | Ci.nsIClearDataService.CLEAR_COOKIES;
+            Services.clearData.deleteData(flags, () => resolve(true));
+        ";
+        let _ = self.with_chrome_async_script(script, &[])?;
+        Ok(())
+    }
+
+    /// Installs a Firefox `.xpi` add-on from an HTTPS/HTTP URL or a local `.xpi`/directory path.
+    /// Automatically falls back to temporary installation for unsigned local add-ons.
+    pub fn install_addon(&mut self, input: &str) -> Result<String, MarionetteError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(MarionetteError::UnexpectedResponse(
+                "Add-on path or URL cannot be empty".to_string(),
+            ));
+        }
+
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            let script = "
+                const resolve = arguments[arguments.length - 1];
+                const url = arguments[0];
+                (async () => {
+                    const { AddonManager } = ChromeUtils.importESModule('resource://gre/modules/AddonManager.sys.mjs');
+                    const install = await AddonManager.getInstallForURL(url);
+                    const addon = await install.install();
+                    resolve({ ok: true, id: addon ? addon.id : '', name: addon ? addon.name : '' });
+                })().catch(err => resolve({ ok: false, error: String(err) }));
+            ";
+            let res = self.with_chrome_async_script(script, &[json!(trimmed)])?;
+            let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if !ok {
+                let err_msg = res
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Add-on URL installation failed");
+                return Err(MarionetteError::Remote {
+                    kind: "addon install error".to_string(),
+                    message: err_msg.to_string(),
+                });
+            }
+            let id = res.get("id").and_then(Value::as_str).unwrap_or_default();
+            let name = res.get("name").and_then(Value::as_str).unwrap_or(id);
+            return Ok(format!("Installed add-on: {name} ({id})"));
+        }
+
+        let is_dir = std::path::Path::new(trimmed).is_dir();
+        if is_dir {
+            let val = self.send_command(
+                "Addon:Install",
+                json!({ "path": trimmed, "temporary": true }),
+            )?;
+            let id = val.get("value").and_then(Value::as_str).unwrap_or(trimmed);
+            return Ok(format!(
+                "Loaded unpacked add-on for this session: {id}"
+            ));
+        }
+
+        match self.send_command(
+            "Addon:Install",
+            json!({ "path": trimmed, "temporary": false }),
+        ) {
+            Ok(val) => {
+                let id = val.get("value").and_then(Value::as_str).unwrap_or(trimmed);
+                Ok(format!("Installed add-on: {id}"))
+            }
+            Err(MarionetteError::Remote { message, .. })
+                if message.contains("ERROR_SIGNEDSTATE_REQUIRED") =>
+            {
+                let val = self.send_command(
+                    "Addon:Install",
+                    json!({ "path": trimmed, "temporary": true }),
+                )?;
+                let id = val.get("value").and_then(Value::as_str).unwrap_or(trimmed);
+                Ok(format!(
+                    "Loaded unsigned local add-on for this session: {id}"
+                ))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn list_user_addons(&mut self) -> Result<Vec<AddonInfo>, MarionetteError> {
+        let script = "
+            const resolve = arguments[arguments.length - 1];
+            (async () => {
+                const { AddonManager } = ChromeUtils.importESModule('resource://gre/modules/AddonManager.sys.mjs');
+                const list = await AddonManager.getAddonsByTypes(['extension']);
+                resolve(list
+                    .filter(a => !a.hidden && !a.isSystem)
+                    .map(a => ({
+                        id: a.id || '',
+                        name: a.name || a.id || '',
+                        version: a.version || '',
+                        description: a.description || '',
+                        active: Boolean(a.isActive),
+                        temporary: Boolean(a.temporarilyInstalled),
+                        options_url: a.optionsURL || null
+                    })));
+            })().catch(() => resolve([]));
+        ";
+        let val = self.with_chrome_async_script(script, &[])?;
+        let addons: Vec<AddonInfo> = serde_json::from_value(val).unwrap_or_default();
+        Ok(addons)
+    }
+
+    pub fn set_addon_enabled(&mut self, id: &str, enabled: bool) -> Result<(), MarionetteError> {
+        let script = "
+            const resolve = arguments[arguments.length - 1];
+            const id = arguments[0];
+            const enabled = Boolean(arguments[1]);
+            (async () => {
+                const { AddonManager } = ChromeUtils.importESModule('resource://gre/modules/AddonManager.sys.mjs');
+                const addon = await AddonManager.getAddonByID(id);
+                if (!addon) { resolve(false); return; }
+                if (enabled) await addon.enable(); else await addon.disable();
+                resolve(true);
+            })().catch(() => resolve(false));
+        ";
+        let _ = self.with_chrome_async_script(script, &[json!(id), json!(enabled)])?;
+        Ok(())
+    }
+
+    pub fn uninstall_addon(&mut self, id: &str) -> Result<(), MarionetteError> {
+        let script = "
+            const resolve = arguments[arguments.length - 1];
+            const id = arguments[0];
+            (async () => {
+                const { AddonManager } = ChromeUtils.importESModule('resource://gre/modules/AddonManager.sys.mjs');
+                const addon = await AddonManager.getAddonByID(id);
+                if (addon) await addon.uninstall();
+                resolve(true);
+            })().catch(() => resolve(false));
+        ";
+        let _ = self.with_chrome_async_script(script, &[json!(id)])?;
+        Ok(())
+    }
+
+    pub fn list_downloads(&mut self) -> Result<Vec<DownloadItem>, MarionetteError> {
+        let script = "
+            const resolve = arguments[arguments.length - 1];
+            (async () => {
+                const { Downloads } = ChromeUtils.importESModule('resource://gre/modules/Downloads.sys.mjs');
+                const list = await Downloads.getList(Downloads.ALL);
+                const items = await list.getAll();
+                resolve(items.map(d => {
+                    const target = d.target?.path || '';
+                    const parts = target.split(/[\\\\/]/);
+                    const filename = parts[parts.length - 1] || d.source?.url || 'download';
+                    return {
+                        filename,
+                        url: d.source?.url || '',
+                        target_path: target,
+                        current_bytes: Number(d.currentBytes || 0),
+                        total_bytes: Number(d.totalBytes || 0),
+                        succeeded: Boolean(d.succeeded),
+                        error: Boolean(d.error),
+                        stopped: Boolean(d.stopped)
+                    };
+                }));
+            })().catch(() => resolve([]));
+        ";
+        let val = self.with_chrome_async_script(script, &[])?;
+        let items: Vec<DownloadItem> = serde_json::from_value(val).unwrap_or_default();
+        Ok(items)
+    }
+
+    pub fn clear_finished_downloads(&mut self) -> Result<(), MarionetteError> {
+        let script = "
+            const resolve = arguments[arguments.length - 1];
+            (async () => {
+                const { Downloads } = ChromeUtils.importESModule('resource://gre/modules/Downloads.sys.mjs');
+                const list = await Downloads.getList(Downloads.ALL);
+                await list.removeFinished();
+                resolve(true);
+            })().catch(() => resolve(false));
+        ";
+        let _ = self.with_chrome_async_script(script, &[])?;
+        Ok(())
+    }
+
+    pub fn find_in_page(
+        &mut self,
+        query: &str,
+        backwards: bool,
+        case_sensitive: bool,
+    ) -> Result<FindResult, MarionetteError> {
+        if query.is_empty() {
+            self.clear_find()?;
+            return Ok(FindResult {
+                query: String::new(),
+                found: false,
+                total_matches: 0,
+            });
+        }
+
+        let content_res = self.execute_script(
+            "const q = arguments[0];\
+             const cs = Boolean(arguments[1]);\
+             const back = Boolean(arguments[2]);\
+             const found = window.find(q, cs, back, true, false, false, false);\
+             const text = document.body ? (document.body.innerText || '') : '';\
+             const hay = cs ? text : text.toLowerCase();\
+             const needle = cs ? q : q.toLowerCase();\
+             let count = 0;\
+             if (needle.length > 0) {\
+               let idx = 0;\
+               while ((idx = hay.indexOf(needle, idx)) !== -1) { count++; idx += needle.length; }\
+             }\
+             return { found: Boolean(found), count };",
+            &[json!(query), json!(case_sensitive), json!(backwards)],
+        )?;
+
+        let found = content_res
+            .get("found")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let total_matches = content_res
+            .get("count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+
+        let _ = self.with_chrome_script(
+            "if (typeof gBrowser !== 'undefined' && gBrowser.selectedBrowser?.finder) {\
+               gBrowser.selectedBrowser.finder.highlight(true, arguments[0], Boolean(arguments[1]));\
+             }",
+            &[json!(query), json!(case_sensitive)],
+        );
+
+        Ok(FindResult {
+            query: query.to_string(),
+            found,
+            total_matches,
+        })
+    }
+
+    pub fn clear_find(&mut self) -> Result<(), MarionetteError> {
+        let _ = self.with_chrome_script(
+            "if (typeof gBrowser !== 'undefined' && gBrowser.selectedBrowser?.finder) {\
+               gBrowser.selectedBrowser.finder.highlight(false, '', false);\
+               gBrowser.selectedBrowser.finder.removeSelection();\
+             }",
+            &[],
+        );
+        let _ = self.execute_script("window.getSelection()?.removeAllRanges();", &[]);
         Ok(())
     }
 
@@ -402,7 +772,6 @@ impl MarionetteClient {
             });
         }
 
-        // Fallback to pure WebDriver content queries if chrome script was unavailable
         let url = self.get_current_url().unwrap_or_default();
         let title = self.get_title().unwrap_or_default();
         let ready = self
