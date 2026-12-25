@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use crate::config::{LaunchOptions, find_gecko_binary};
-use crate::marionette::{MarionetteClient, TabSnapshot};
+use crate::marionette::{AddonInfo, DownloadItem, FindResult, MarionetteClient, TabSnapshot};
+use crate::settings::{BrowserSettings, StartupMode};
+use crate::start_page::write_start_page;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabInfo {
@@ -25,11 +27,25 @@ pub enum GeckoCommand {
     Forward,
     Reload,
     Stop,
+    OpenHome,
     NewTab(Option<String>),
     SwitchTab(String),
     CloseTab(String),
     SetDarkMode(bool),
     SetZoom(f64),
+    InstallAddon(String),
+    SetAddonEnabled { id: String, enabled: bool },
+    UninstallAddon(String),
+    RefreshAddons,
+    FindInPage {
+        query: String,
+        backwards: bool,
+        case_sensitive: bool,
+    },
+    ClearFind,
+    ApplySettings(BrowserSettings),
+    ClearBrowsingData,
+    ClearDownloads,
     Shutdown,
 }
 
@@ -40,6 +56,7 @@ pub enum GeckoEvent {
         pid: Option<u32>,
         version: String,
         active_handle: String,
+        start_page_url: String,
         tabs: Vec<TabInfo>,
     },
     StateSync {
@@ -47,6 +64,11 @@ pub enum GeckoEvent {
         snapshot: TabSnapshot,
         tabs: Vec<TabInfo>,
     },
+    AddonsUpdated(Vec<AddonInfo>),
+    AddonMessage(String),
+    DownloadsUpdated(Vec<DownloadItem>),
+    FindUpdated(FindResult),
+    DataCleared,
     Error(String),
     Exited(String),
 }
@@ -58,14 +80,18 @@ pub struct GeckoBackend {
 }
 
 impl GeckoBackend {
-    pub fn spawn(options: LaunchOptions, repaint_wake: Box<dyn Fn() + Send>) -> Self {
+    pub fn spawn(
+        options: LaunchOptions,
+        settings: BrowserSettings,
+        repaint_wake: Box<dyn Fn() + Send>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
 
         let worker_handle = thread::Builder::new()
             .name("gecko-worker".to_string())
             .spawn(move || {
-                run_worker(options, cmd_rx, event_tx, repaint_wake);
+                run_worker(options, settings, cmd_rx, event_tx, repaint_wake);
             })
             .expect("failed to spawn gecko-worker thread");
 
@@ -96,20 +122,25 @@ impl Drop for GeckoBackend {
 
 struct GeckoProcess {
     child: Child,
+    profile_path: std::path::PathBuf,
     _temp_profile: Option<TempDir>,
 }
 
 impl GeckoProcess {
-    fn spawn(options: &LaunchOptions, marionette_port: u16) -> Result<Self, String> {
+    fn spawn(
+        options: &LaunchOptions,
+        settings: &BrowserSettings,
+        marionette_port: u16,
+    ) -> Result<(Self, String), String> {
         let firefox_bin = find_gecko_binary(options.firefox_bin.as_deref())?;
 
         let (profile_path, temp_profile) = match &options.profile_dir {
-            Some(dir) => {
+            Some(dir) if !options.ephemeral_profile => {
                 fs::create_dir_all(dir)
                     .map_err(|e| format!("failed to create profile dir {}: {e}", dir.display()))?;
                 (dir.clone(), None)
             }
-            None => {
+            _ => {
                 let tmp = tempfile::Builder::new()
                     .prefix("borgor-gecko-")
                     .tempdir()
@@ -118,12 +149,8 @@ impl GeckoProcess {
             }
         };
 
-        write_profile_files(
-            &profile_path,
-            marionette_port,
-            options.dark_mode,
-            options.software_render,
-        )?;
+        write_profile_files(&profile_path, marionette_port, settings)?;
+        let start_page_url = write_start_page(&profile_path, settings.search_engine)?;
 
         let log_path = profile_path.join("gecko.stderr.log");
         let stderr_stdio = match File::create(&log_path) {
@@ -143,7 +170,6 @@ impl GeckoProcess {
             .stderr(stderr_stdio);
 
         if options.embed_x11 {
-            // Ensure Gecko uses X11/XWayland so XReparentWindow works even on Wayland desktops.
             cmd.env("GDK_BACKEND", "x11");
             cmd.env("MOZ_ENABLE_WAYLAND", "0");
         }
@@ -155,10 +181,14 @@ impl GeckoProcess {
             )
         })?;
 
-        Ok(Self {
-            child,
-            _temp_profile: temp_profile,
-        })
+        Ok((
+            Self {
+                child,
+                profile_path,
+                _temp_profile: temp_profile,
+            },
+            start_page_url,
+        ))
     }
 
     fn kill_and_wait(&mut self) {
@@ -186,8 +216,7 @@ pub fn allocate_ephemeral_port() -> Result<u16, String> {
 pub fn write_profile_files(
     profile_dir: &Path,
     marionette_port: u16,
-    dark_mode: bool,
-    software_render: bool,
+    settings: &BrowserSettings,
 ) -> Result<(), String> {
     let chrome_dir = profile_dir.join("chrome");
     fs::create_dir_all(&chrome_dir)
@@ -219,12 +248,15 @@ pub fn write_profile_files(
     fs::write(chrome_dir.join("userChrome.css"), user_chrome_css)
         .map_err(|e| format!("failed to write userChrome.css: {e}"))?;
 
-    let color_scheme_override = if dark_mode { 0 } else { 1 };
-    let sw_render_line = if software_render {
+    let color_scheme_override = if settings.dark_mode { 0 } else { 1 };
+    let sw_render_line = if settings.software_render {
         "user_pref(\"gfx.webrender.software\", true);\n"
     } else {
         ""
     };
+    let dl_dir_json =
+        serde_json::to_string(&settings.download_dir.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "\"/tmp\"".to_string());
 
     let user_js = format!(
         r#"user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
@@ -242,8 +274,23 @@ user_pref("browser.tabs.warnOnCloseOtherTabs", false);
 user_pref("browser.link.open_newwindow", 3);
 user_pref("browser.link.open_newwindow.restriction", 0);
 user_pref("pdfjs.disabled", false);
+user_pref("xpinstall.enabled", true);
+user_pref("extensions.webapi.testing", true);
+user_pref("dom.disable_open_during_load", {block_popups});
+user_pref("dom.security.https_only_mode", {https_only});
+user_pref("privacy.donottrackheader.enabled", {dnt});
+user_pref("privacy.trackingprotection.enabled", {tp});
+user_pref("javascript.enabled", {js_enabled});
+user_pref("browser.download.folderList", 2);
+user_pref("browser.download.useDownloadDir", true);
+user_pref("browser.download.dir", {dl_dir_json});
 user_pref("layout.css.prefers-color-scheme.content-override", {color_scheme_override});
-{sw_render_line}"#
+{sw_render_line}"#,
+        block_popups = settings.block_popups,
+        https_only = settings.https_only_mode,
+        dnt = settings.do_not_track,
+        tp = settings.tracking_protection,
+        js_enabled = settings.javascript_enabled,
     );
 
     fs::write(profile_dir.join("user.js"), user_js)
@@ -263,7 +310,6 @@ fn sync_tabs_and_snapshot(
     let handles = client.get_window_handles().ok()?;
     let active_handle = client.get_window_handle().ok()?;
 
-    // Read all tab labels/URIs in one chrome JS call so background tabs stay up to date.
     let chrome_tabs = client
         .with_chrome_script(
             "if (typeof gBrowser === 'undefined') return [];\
@@ -329,8 +375,23 @@ fn sync_tabs_and_snapshot(
     Some((active_handle, snapshot))
 }
 
+fn home_target(settings: &BrowserSettings, start_page_url: &str) -> String {
+    match settings.startup_mode {
+        StartupMode::StartPage => start_page_url.to_string(),
+        StartupMode::CustomHomepage => {
+            let trimmed = settings.custom_homepage.trim();
+            if trimmed.is_empty() {
+                start_page_url.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+}
+
 fn run_worker(
     options: LaunchOptions,
+    mut settings: BrowserSettings,
     cmd_rx: Receiver<GeckoCommand>,
     event_tx: Sender<GeckoEvent>,
     repaint_wake: Box<dyn Fn() + Send>,
@@ -349,13 +410,14 @@ fn run_worker(
         }
     };
 
-    let mut proc_guard = match GeckoProcess::spawn(&options, port) {
-        Ok(proc_guard) => proc_guard,
-        Err(err) => {
-            emit(&event_tx, &*repaint_wake, GeckoEvent::Error(err));
-            return;
-        }
-    };
+    let (mut proc_guard, mut start_page_url) =
+        match GeckoProcess::spawn(&options, &settings, port) {
+            Ok(pair) => pair,
+            Err(err) => {
+                emit(&event_tx, &*repaint_wake, GeckoEvent::Error(err));
+                return;
+            }
+        };
 
     let mut client = match MarionetteClient::connect_with_retry(port, Duration::from_secs(25)) {
         Ok(c) => c,
@@ -381,10 +443,19 @@ fn run_worker(
         }
     };
 
+    if (settings.default_zoom - 1.0).abs() > 0.01 {
+        let _ = client.set_zoom(settings.default_zoom);
+    }
+
     let pid = session.process_id.or_else(|| Some(proc_guard.child.id()));
     let mut known_tabs: Vec<TabInfo> = Vec::new();
 
-    if let Err(err) = client.navigate(&options.initial_url) {
+    let first_url = options
+        .initial_url
+        .clone()
+        .unwrap_or_else(|| home_target(&settings, &start_page_url));
+
+    if let Err(err) = client.navigate(&first_url) {
         emit(
             &event_tx,
             &*repaint_wake,
@@ -399,8 +470,8 @@ fn run_worker(
     if known_tabs.is_empty() {
         known_tabs.push(TabInfo {
             handle: active_handle.clone(),
-            title: options.initial_url.clone(),
-            url: options.initial_url.clone(),
+            title: "New Tab".to_string(),
+            url: first_url,
         });
     }
 
@@ -411,11 +482,28 @@ fn run_worker(
             pid,
             version: session.browser_version,
             active_handle,
+            start_page_url: start_page_url.clone(),
             tabs: known_tabs.clone(),
         },
     );
 
+    if let Ok(addons) = client.list_user_addons() {
+        emit(
+            &event_tx,
+            &*repaint_wake,
+            GeckoEvent::AddonsUpdated(addons),
+        );
+    }
+    if let Ok(downloads) = client.list_downloads() {
+        emit(
+            &event_tx,
+            &*repaint_wake,
+            GeckoEvent::DownloadsUpdated(downloads),
+        );
+    }
+
     let mut last_poll = Instant::now();
+    let mut last_secondary_poll = Instant::now();
     loop {
         if let Ok(Some(status)) = proc_guard.child.try_wait() {
             emit(
@@ -426,12 +514,21 @@ fn run_worker(
             break;
         }
 
-        let poll_interval = Duration::from_millis(200);
+        let poll_interval = Duration::from_millis(220);
         let wait_time = poll_interval.saturating_sub(last_poll.elapsed());
 
         match cmd_rx.recv_timeout(wait_time) {
             Ok(cmd) => {
-                if !handle_command(cmd, &mut client, &known_tabs, &event_tx, &*repaint_wake) {
+                if !handle_command(
+                    cmd,
+                    &mut client,
+                    &known_tabs,
+                    &proc_guard.profile_path,
+                    &mut start_page_url,
+                    &mut settings,
+                    &event_tx,
+                    &*repaint_wake,
+                ) {
                     break;
                 }
                 if let Some((active_handle, snapshot)) =
@@ -463,6 +560,23 @@ fn run_worker(
                         },
                     );
                 }
+                if last_secondary_poll.elapsed() >= Duration::from_millis(1600) {
+                    if let Ok(downloads) = client.list_downloads() {
+                        emit(
+                            &event_tx,
+                            &*repaint_wake,
+                            GeckoEvent::DownloadsUpdated(downloads),
+                        );
+                    }
+                    if let Ok(addons) = client.list_user_addons() {
+                        emit(
+                            &event_tx,
+                            &*repaint_wake,
+                            GeckoEvent::AddonsUpdated(addons),
+                        );
+                    }
+                    last_secondary_poll = Instant::now();
+                }
                 last_poll = Instant::now();
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -475,10 +589,14 @@ fn run_worker(
     proc_guard.kill_and_wait();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     cmd: GeckoCommand,
     client: &mut MarionetteClient,
     known_tabs: &[TabInfo],
+    profile_path: &Path,
+    start_page_url: &mut String,
+    settings: &mut BrowserSettings,
     event_tx: &Sender<GeckoEvent>,
     repaint_wake: &dyn Fn(),
 ) -> bool {
@@ -488,9 +606,13 @@ fn handle_command(
         GeckoCommand::Forward => client.forward(),
         GeckoCommand::Reload => client.refresh(),
         GeckoCommand::Stop => client.stop_loading(),
+        GeckoCommand::OpenHome => {
+            let target = home_target(settings, start_page_url);
+            client.navigate(&target)
+        }
         GeckoCommand::NewTab(url) => {
-            let target = url.as_deref();
-            client.new_tab(target).map(|_| ())
+            let target = url.unwrap_or_else(|| start_page_url.clone());
+            client.new_tab(Some(&target)).map(|_| ())
         }
         GeckoCommand::SwitchTab(handle) => client.switch_to_window(&handle),
         GeckoCommand::CloseTab(handle) => {
@@ -516,8 +638,91 @@ fn handle_command(
                 }
             }
         }
-        GeckoCommand::SetDarkMode(dark) => client.set_dark_mode(dark),
+        GeckoCommand::SetDarkMode(dark) => {
+            settings.dark_mode = dark;
+            client.set_dark_mode(dark)
+        }
         GeckoCommand::SetZoom(zoom) => client.set_zoom(zoom),
+        GeckoCommand::InstallAddon(input) => match client.install_addon(&input) {
+            Ok(msg) => {
+                emit(event_tx, repaint_wake, GeckoEvent::AddonMessage(msg));
+                if let Ok(addons) = client.list_user_addons() {
+                    emit(event_tx, repaint_wake, GeckoEvent::AddonsUpdated(addons));
+                }
+                Ok(())
+            }
+            Err(err) => {
+                emit(
+                    event_tx,
+                    repaint_wake,
+                    GeckoEvent::AddonMessage(format!("Install failed: {err}")),
+                );
+                Ok(())
+            }
+        },
+        GeckoCommand::SetAddonEnabled { id, enabled } => {
+            let res = client.set_addon_enabled(&id, enabled);
+            if let Ok(addons) = client.list_user_addons() {
+                emit(event_tx, repaint_wake, GeckoEvent::AddonsUpdated(addons));
+            }
+            res
+        }
+        GeckoCommand::UninstallAddon(id) => {
+            let res = client.uninstall_addon(&id);
+            if let Ok(addons) = client.list_user_addons() {
+                emit(event_tx, repaint_wake, GeckoEvent::AddonsUpdated(addons));
+            }
+            emit(
+                event_tx,
+                repaint_wake,
+                GeckoEvent::AddonMessage(format!("Removed add-on: {id}")),
+            );
+            res
+        }
+        GeckoCommand::RefreshAddons => {
+            if let Ok(addons) = client.list_user_addons() {
+                emit(event_tx, repaint_wake, GeckoEvent::AddonsUpdated(addons));
+            }
+            Ok(())
+        }
+        GeckoCommand::FindInPage {
+            query,
+            backwards,
+            case_sensitive,
+        } => match client.find_in_page(&query, backwards, case_sensitive) {
+            Ok(res) => {
+                emit(event_tx, repaint_wake, GeckoEvent::FindUpdated(res));
+                Ok(())
+            }
+            Err(err) => Err(err),
+        },
+        GeckoCommand::ClearFind => client.clear_find(),
+        GeckoCommand::ApplySettings(new_settings) => {
+            if new_settings.search_engine != settings.search_engine
+                && let Ok(updated_start) =
+                    write_start_page(profile_path, new_settings.search_engine)
+            {
+                *start_page_url = updated_start;
+            }
+            *settings = new_settings;
+            client.apply_settings(settings)
+        }
+        GeckoCommand::ClearBrowsingData => {
+            let res = client.clear_browsing_data();
+            emit(event_tx, repaint_wake, GeckoEvent::DataCleared);
+            res
+        }
+        GeckoCommand::ClearDownloads => {
+            let res = client.clear_finished_downloads();
+            if let Ok(downloads) = client.list_downloads() {
+                emit(
+                    event_tx,
+                    repaint_wake,
+                    GeckoEvent::DownloadsUpdated(downloads),
+                );
+            }
+            res
+        }
         GeckoCommand::Shutdown => {
             let _ = client.quit();
             return false;
@@ -541,13 +746,19 @@ mod tests {
     #[test]
     fn generates_profile_user_js_and_user_chrome() {
         let dir = TempDir::new().unwrap();
-        write_profile_files(dir.path(), 29123, true, true).unwrap();
+        let settings = BrowserSettings {
+            dark_mode: true,
+            software_render: true,
+            ..Default::default()
+        };
+        write_profile_files(dir.path(), 29123, &settings).unwrap();
 
         let user_js = fs::read_to_string(dir.path().join("user.js")).unwrap();
         assert!(user_js.contains("marionette.port\", 29123"));
         assert!(user_js.contains("content-override\", 0"));
         assert!(user_js.contains("gfx.webrender.software\", true"));
         assert!(user_js.contains("pdfjs.disabled\", false"));
+        assert!(user_js.contains("xpinstall.enabled\", true"));
 
         let css = fs::read_to_string(dir.path().join("chrome").join("userChrome.css")).unwrap();
         assert!(css.contains("#navigator-toolbox"));

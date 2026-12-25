@@ -4,29 +4,38 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::bookmarks::default_bookmarks_path;
-use crate::url_util::{DEFAULT_HOME, normalize_input};
+use crate::settings::{
+    BrowserSettings, default_history_path, default_profile_dir, default_settings_path,
+};
+use crate::url_util::normalize_with_engine;
 
 #[derive(Debug, Clone)]
 pub struct LaunchOptions {
-    pub initial_url: String,
-    pub dark_mode: bool,
+    pub initial_url: Option<String>,
+    pub dark_mode_override: Option<bool>,
     pub embed_x11: bool,
-    pub software_render: bool,
+    pub software_render_override: Option<bool>,
+    pub ephemeral_profile: bool,
     pub firefox_bin: Option<PathBuf>,
     pub profile_dir: Option<PathBuf>,
     pub bookmarks_file: PathBuf,
+    pub settings_file: PathBuf,
+    pub history_file: PathBuf,
 }
 
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
-            initial_url: DEFAULT_HOME.to_string(),
-            dark_mode: false,
+            initial_url: None,
+            dark_mode_override: None,
             embed_x11: true,
-            software_render: false,
+            software_render_override: None,
+            ephemeral_profile: false,
             firefox_bin: None,
-            profile_dir: None,
+            profile_dir: Some(default_profile_dir()),
             bookmarks_file: default_bookmarks_path(),
+            settings_file: default_settings_path(),
+            history_file: default_history_path(),
         }
     }
 }
@@ -37,23 +46,30 @@ where
     S: Into<String>,
 {
     let mut opts = LaunchOptions::default();
-    if let Ok(val) = std::env::var("BORGOR_SW_RENDER") {
-        opts.software_render = matches!(val.as_str(), "1" | "true" | "TRUE" | "yes");
+    if let Ok(val) = std::env::var("BORGOR_SW_RENDER")
+        && matches!(val.as_str(), "1" | "true" | "TRUE" | "yes")
+    {
+        opts.software_render_override = Some(true);
     }
 
+    let mut raw_initial_url: Option<String> = None;
     let mut iter = args.into_iter().map(Into::into);
     let _bin = iter.next();
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
-            "--dark" => opts.dark_mode = true,
-            "--light" => opts.dark_mode = false,
+            "--dark" => opts.dark_mode_override = Some(true),
+            "--light" => opts.dark_mode_override = Some(false),
             "--no-embed" => opts.embed_x11 = false,
-            "--software-render" => opts.software_render = true,
+            "--software-render" => opts.software_render_override = Some(true),
+            "--ephemeral" => {
+                opts.ephemeral_profile = true;
+                opts.profile_dir = None;
+            }
             "--url" => {
                 let value = iter.next().ok_or("--url requires a value")?;
-                opts.initial_url = normalize_input(&value);
+                raw_initial_url = Some(value);
             }
             "--firefox" => {
                 let value = iter.next().ok_or("--firefox requires a path")?;
@@ -61,19 +77,33 @@ where
             }
             "--profile-dir" => {
                 let value = iter.next().ok_or("--profile-dir requires a path")?;
+                opts.ephemeral_profile = false;
                 opts.profile_dir = Some(PathBuf::from(value));
             }
             "--bookmarks" => {
                 let value = iter.next().ok_or("--bookmarks requires a path")?;
                 opts.bookmarks_file = PathBuf::from(value);
             }
+            "--settings" => {
+                let value = iter.next().ok_or("--settings requires a path")?;
+                opts.settings_file = PathBuf::from(value);
+            }
+            "--history" => {
+                let value = iter.next().ok_or("--history requires a path")?;
+                opts.history_file = PathBuf::from(value);
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!("Unknown flag: {flag}. Run with --help for usage."));
             }
             positional => {
-                opts.initial_url = normalize_input(positional);
+                raw_initial_url = Some(positional.to_string());
             }
         }
+    }
+
+    if let Some(raw) = raw_initial_url {
+        let settings = BrowserSettings::load_or_default(&opts.settings_file);
+        opts.initial_url = Some(normalize_with_engine(&raw, settings.search_engine));
     }
 
     Ok(Some(opts))
@@ -87,14 +117,17 @@ pub fn print_usage() {
            borgor-browser [OPTIONS] [URL]\n\
          \n\
          OPTIONS:\n\
-           --url <URL>          Initial URL or search query\n\
+           --url <URL>          Initial URL or search query (defaults to Borgor Start Page)\n\
            --dark               Start in dark mode\n\
            --light              Start in light mode\n\
            --no-embed           Run Gecko in a separate window instead of embedding via X11\n\
            --software-render    Force Gecko software WebRender (useful on headless Xvfb/VMs)\n\
+           --ephemeral          Use a temporary Gecko profile instead of persistent profile\n\
            --firefox <PATH>     Explicit path to Firefox/Gecko binary\n\
-           --profile-dir <PATH> Persistent Gecko profile directory (defaults to temporary profile)\n\
+           --profile-dir <PATH> Persistent Gecko profile directory\n\
            --bookmarks <PATH>   Bookmarks JSON file path\n\
+           --settings <PATH>    Settings JSON file path\n\
+           --history <PATH>     History JSON file path\n\
            -h, --help           Print help\n"
     );
 }
@@ -118,7 +151,6 @@ fn is_broken_ubuntu_snap_stub(path: &Path) -> bool {
     if !calls_snap {
         return false;
     }
-    // Only consider it broken if `snap` is absent or `/snap/bin/firefox` does not exist.
     let snap_bin = Path::new("/snap/bin/firefox");
     let snap_cmd_ok = Command::new("snap").arg("--version").output().is_ok();
     !(snap_cmd_ok && snap_bin.exists())
@@ -232,9 +264,18 @@ mod tests {
         let opts = parse_cli_args(["borgor-browser", "--dark", "--no-embed", "example.com"])
             .unwrap()
             .unwrap();
-        assert!(opts.dark_mode);
+        assert_eq!(opts.dark_mode_override, Some(true));
         assert!(!opts.embed_x11);
-        assert_eq!(opts.initial_url, "https://example.com");
+        assert_eq!(opts.initial_url.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn ephemeral_clears_persistent_profile() {
+        let opts = parse_cli_args(["borgor-browser", "--ephemeral"])
+            .unwrap()
+            .unwrap();
+        assert!(opts.ephemeral_profile);
+        assert!(opts.profile_dir.is_none());
     }
 
     #[test]
