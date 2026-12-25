@@ -18,6 +18,7 @@ fi
 
 DESKTOP_FILE="${ROOT_DIR}/packaging/borgor-browser.desktop"
 ICON_FILE="${ROOT_DIR}/packaging/borgor-browser.svg"
+ICON_PNG_FILE="${ROOT_DIR}/packaging/borgor-browser.png"
 INSTALL_SCRIPT="${ROOT_DIR}/scripts/install.sh"
 PKGBUILD_TMPL="${ROOT_DIR}/packaging/PKGBUILD"
 
@@ -205,7 +206,8 @@ if command -v appimagetool >/dev/null 2>&1; then
   install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/borgor-browser.desktop"
   install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/usr/share/applications/borgor-browser.desktop"
   install -m 0644 "${ICON_FILE}" "${APPDIR}/borgor-browser.svg"
-  install -m 0644 "${ICON_FILE}" "${APPDIR}/.DirIcon"
+  install -m 0644 "${ICON_PNG_FILE}" "${APPDIR}/.DirIcon"
+  install -m 0644 "${ICON_PNG_FILE}" "${APPDIR}/borgor-browser.png"
   install -m 0644 "${ICON_FILE}" "${APPDIR}/usr/share/icons/hicolor/scalable/apps/borgor-browser.svg"
 
   cat > "${APPDIR}/AppRun" <<'EOF'
