@@ -2,12 +2,33 @@
 
 A modern, self-contained **Rust** desktop web browser built with `eframe`/`egui` and `x11rb`, powered by an official **Mozilla Firefox Gecko** engine bundled directly inside the compiled binary.
 
+## Screenshots
+
+### Dark Mode vs. Light Mode
+
+| Dark Mode | Light Mode |
+|---|---|
+| ![Borgor Browser Start Page in Dark Mode](docs/screenshots/01-start-page-dark.png) | ![Borgor Browser Start Page in Light Mode](docs/screenshots/02-start-page-light.png) |
+| *Modern Start Page, pill omnibox, custom vector icons (Dark Mode)* | *Synchronized Light Mode Start Page & browser chrome* |
+
+### Browsing, Settings, Add-ons & DevTools
+
+| Find-in-Page (`Ctrl+F`) — Dark Mode | Browser Settings (`Ctrl+,`) — Light Mode |
+|---|---|
+| ![Wikipedia rendered with Find-in-Page in Dark Mode](docs/screenshots/03-wikipedia-find-dark.png) | ![Wikipedia Gecko article alongside Browser Settings in Light Mode](docs/screenshots/04-settings-light.png) |
+| *Wikipedia rendering with live Find-in-Page match highlighting* | *Live web rendering alongside the Settings drawer in Light Mode* |
+
+| Firefox Add-ons (`Ctrl+Shift+A`) — Dark Mode | Zero-WebDriver & DevTools (`F12`) — Dark Mode |
+|---|---|
+| ![addons.mozilla.org with Firefox Add-ons Drawer in Dark Mode](docs/screenshots/05-addons-dark.png) | ![Zero WebDriver check and Gecko DevTools Inspector in Dark Mode](docs/screenshots/06-devtools-telemetry-dark.png) |
+| *AMO store and extension manager sidebar* | *`navigator.webdriver === false`, native UA, and docked Gecko Inspector* |
+
 ## Architecture
 
 - **Rust Frontend ([`src/app.rs`](src/app.rs), [`src/icons.rs`](src/icons.rs), [`src/main.rs`](src/main.rs))**: Clean dark/light desktop browser shell with custom vector icons, rounded omnibox with placeholders, multi-tab strip, closed-tab stack, Find-in-Page bar, and collapsible side drawer (Bookmarks, History, Downloads, Firefox Add-ons, Settings).
 - **Bundled Official Gecko Runtime ([`build.rs`](build.rs), [`src/bundled_gecko.rs`](src/bundled_gecko.rs))**: Embeds the verified official Mozilla Firefox release archive inside the executable at build time (`bundled-gecko` default feature) and unpacks it once on first launch into `~/.local/share/borgor-browser/runtime/` — never falling back to patched automation/Playwright browsers.
 - **Zero-WebDriver AutoConfig IPC ([`src/gecko.rs`](src/gecko.rs), [`src/gecko_ipc.rs`](src/gecko_ipc.rs))**: Controls Gecko natively through Firefox Enterprise AutoConfig (`defaults/pref/autoconfig.js` + `borgor.cfg`) over a tokenized loopback WebSocket bridge without `--marionette`, keeping `navigator.webdriver === false`, Fission, CHIPS, and standard browser security fingerprints intact.
-- **X11 Viewport Embedding ([`src/x11_embed.rs`](src/x11_embed.rs))**: Reparents the Gecko X11 window directly inside the Rust application window and keeps geometry synchronized across resizes, toolbars, and side drawers.
+- **X11 Viewport Embedding & Input Shield ([`src/x11_embed.rs`](src/x11_embed.rs))**: Reparents the Gecko X11 window directly inside the Rust application window, keeps geometry synchronized across resizes, toolbars, and side drawers, and uses an `InputOnly` X11 focus shield so `egui` text boxes reliably receive typing even while the pointer hovers over the web viewport.
 
 ## Features
 
@@ -105,6 +126,39 @@ cargo clippy --all-targets -- -D warnings
 xvfb-run -a cargo test
 ```
 
+## Disclaimers
+
+- **No Affiliation or Endorsement**: Borgor Browser is an independent open-source project and is **not affiliated with, endorsed by, or sponsored by the Mozilla Foundation, Mozilla Corporation, or the Firefox project**. Mozilla® and Firefox® are registered trademarks of the Mozilla Foundation. Third-party search providers and quick-launch sites shown on the Start Page or in Settings remain the trademarks of their respective owners.
+- **Separate Licensing of the Bundled Runtime**: Borgor Browser's original Rust codebase, build script, and packaging scripts in this repository are licensed under the **MIT License** ([LICENSE](LICENSE)). Pre-built binaries compiled with the default `bundled-gecko` feature download and embed an unmodified official **Mozilla Firefox / Gecko** release (`162.0.2`), which is governed by the **Mozilla Public License 2.0 (MPL-2.0)** and the accompanying third-party open-source notices distributed inside the extracted runtime directory (`~/.local/share/borgor-browser/runtime/`). Redistribution of bundled binaries must comply with both the MIT License and Mozilla's MPL-2.0 terms.
+- **Anti-Bot & Website Compatibility**: Borgor Browser launches an official Mozilla Firefox binary without `--marionette` or `navigator.webdriver` automation flags; however, individual website behavior, CAPTCHA/challenge outcomes, and anti-abuse checks depend on external site policies, network/IP reputation, and system environment, and are outside this project's control.
+- **Software Warranty & Add-ons**: This software is provided **"as is"** without warranty of any kind. Firefox extensions (`.xpi`) installed by the user run with permissions managed by Gecko's Add-on Manager; review extensions carefully before installing them.
+
+## Attribution & Credits
+
+Borgor Browser is made possible by the following open-source engines, libraries, and tools:
+
+### Rendering Engine & Compression Runtime
+- **[Mozilla Firefox & Gecko (`162.0.2`)](https://www.mozilla.org/firefox/)** — Web rendering engine, SpiderMonkey JavaScript runtime, DevTools, and WebExtensions runtime (`MPL-2.0`).
+- **[XZ Utils / `liblzma`](https://tukaani.org/xz/)** — Decompression runtime statically linked for unpacking the bundled `.tar.xz` Firefox distribution (`0BSD`).
+
+### Rust Crates
+| Crate | Version | Purpose | License |
+|---|---|---|---|
+| [`egui`](https://github.com/emilk/egui) / [`eframe`](https://github.com/emilk/egui/tree/main/crates/eframe) | `0.38.1` | Immediate-mode Rust UI shell & X11/OpenGL app framework | `MIT OR Apache-2.0` |
+| [`x11rb`](https://github.com/psychon/x11rb) | `0.14.0` | X11 window reparenting, geometry sync, and input focus shield | `MIT OR Apache-2.0` |
+| [`tungstenite`](https://github.com/snapview/tungstenite-rs) | `0.30.0` | Token-authenticated loopback WebSocket AutoConfig IPC | `MIT OR Apache-2.0` |
+| [`liblzma`](https://github.com/portable-network-archive/liblzma-rs) | `0.4.9` | Rust bindings to statically linked XZ decompression | `MIT OR Apache-2.0` |
+| [`tar`](https://github.com/composefs/tar-rs) | `0.4.47` | Extracting the bundled Gecko archive at runtime | `MIT OR Apache-2.0` |
+| [`serde`](https://github.com/serde-rs/serde) / [`serde_json`](https://github.com/serde-rs/json) | `1.0.230` / `1.0.157` | IPC protocol, settings, bookmarks, and history JSON persistence | `MIT OR Apache-2.0` |
+| [`url`](https://github.com/servo/rust-url) | `2.5.9` | WHATWG-compliant URL parsing and omnibox normalization | `MIT OR Apache-2.0` |
+| [`raw-window-handle`](https://github.com/rust-windowing/raw-window-handle) | `0.6.2` | Native X11 window handle extraction | `MIT OR Apache-2.0 OR Zlib` |
+| [`tempfile`](https://github.com/Stebalien/tempfile) | `3.27.0` | Isolated ephemeral Gecko profile directories | `MIT OR Apache-2.0` |
+| [`thiserror`](https://github.com/dtolnay/thiserror) | `2.0.24` | Structured IPC and runtime error types | `MIT OR Apache-2.0` |
+
+### Linux Packaging & Desktop Ecosystem
+- **[AppImage (`appimagetool`)](https://appimage.org/)** (`MIT`), **Debian `dpkg-deb`**, **RPM (`rpmbuild`)**, **Arch Linux `PKGBUILD` / `zstd`**, and **Freedesktop / XDG Desktop Entry** specifications.
+- **X.Org / Xvfb**, **GTK 3**, **Mesa / OpenGL**, and **NSS** runtime libraries on Linux desktop distributions.
+
 ## License
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+This project's Rust source code and packaging scripts are licensed under the MIT License — see [LICENSE](LICENSE) for details. Bundled official Mozilla Firefox components remain governed by the **Mozilla Public License 2.0 (MPL-2.0)**.
