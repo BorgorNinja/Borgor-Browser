@@ -14,6 +14,8 @@ pub struct LaunchOptions {
     pub initial_url: Option<String>,
     pub dark_mode_override: Option<bool>,
     pub embed_x11: bool,
+    pub x11_parent_window: Option<u32>,
+    pub x11_initial_rect: Option<[i32; 4]>,
     pub software_render_override: Option<bool>,
     pub ephemeral_profile: bool,
     pub firefox_bin: Option<PathBuf>,
@@ -29,6 +31,8 @@ impl Default for LaunchOptions {
             initial_url: None,
             dark_mode_override: None,
             embed_x11: true,
+            x11_parent_window: None,
+            x11_initial_rect: None,
             software_render_override: None,
             ephemeral_profile: false,
             firefox_bin: None,
@@ -255,5 +259,13 @@ mod tests {
         if Command::new("snap").arg("--version").output().is_err() {
             assert!(is_broken_ubuntu_snap_stub(&stub));
         }
+    }
+
+    #[test]
+    fn default_launch_options_leaves_x11_preembed_unset() {
+        let opts = LaunchOptions::default();
+        assert!(opts.embed_x11);
+        assert!(opts.x11_parent_window.is_none());
+        assert!(opts.x11_initial_rect.is_none());
     }
 }

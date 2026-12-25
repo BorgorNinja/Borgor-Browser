@@ -54,7 +54,11 @@ pub struct BorgorBrowserApp {
     can_go_forward: bool,
     zoom_factor: f64,
 
-    fullscreen: bool,
+    browser_fullscreen: bool,
+    dom_fullscreen: bool,
+    os_fullscreen: bool,
+    refocus_gecko_frames: u8,
+    last_viewport_rect: Option<PixelRect>,
     drawer_tab: Option<DrawerTab>,
 
     // Bookmarks
@@ -167,7 +171,11 @@ impl BorgorBrowserApp {
             can_go_back: false,
             can_go_forward: false,
             zoom_factor: default_zoom,
-            fullscreen: false,
+            browser_fullscreen: false,
+            dom_fullscreen: false,
+            os_fullscreen: false,
+            refocus_gecko_frames: 0,
+            last_viewport_rect: None,
             drawer_tab: None,
             bookmarks,
             bookmarks_filter: String::new(),
@@ -197,20 +205,26 @@ impl BorgorBrowserApp {
         self.last_error = None;
         self.embed_error = None;
         self.gecko_pid = None;
+        self.set_dom_fullscreen(ctx, false);
         self.engine_status = "Launching Mozilla Gecko...".to_string();
 
         if let Some(mut old) = self.backend.take() {
             old.shutdown();
         }
-        if self.options.embed_x11
-            && let Some(emb) = self.embedder.as_mut()
+        if let Some(emb) = self.embedder.as_mut()
             && emb.is_attached()
         {
-            self.embedder = None;
+            emb.detach();
         }
 
         let wake_ctx = ctx.clone();
         let mut launch_opts = self.options.clone();
+        launch_opts.embed_x11 = self.embedder.is_some();
+        launch_opts.x11_parent_window = self.embedder.as_ref().map(X11Embedder::parent_window);
+        launch_opts.x11_initial_rect = self
+            .last_viewport_rect
+            .map(|r| [r.x, r.y, r.width as i32, r.height as i32])
+            .or(Some([0, 82, 1240, 714]));
         if !self.current_url.is_empty() && !is_start_page_url(&self.current_url) {
             launch_opts.initial_url = Some(self.current_url.clone());
         }
@@ -328,6 +342,9 @@ impl BorgorBrowserApp {
                     self.is_loading = snapshot.is_loading;
                     self.can_go_back = snapshot.can_go_back;
                     self.can_go_forward = snapshot.can_go_forward;
+                    if !snapshot.dom_fullscreen && self.dom_fullscreen {
+                        self.set_dom_fullscreen(ctx, false);
+                    }
 
                     self.engine_status = if self.is_loading {
                         format!("Loading {}...", self.current_url)
@@ -344,6 +361,9 @@ impl BorgorBrowserApp {
                     };
 
                     self.update_window_title(ctx);
+                }
+                GeckoEvent::DomFullscreen(active) => {
+                    self.set_dom_fullscreen(ctx, active);
                 }
                 GeckoEvent::AddonsUpdated(addons) => {
                     self.addons = addons;
@@ -375,6 +395,7 @@ impl BorgorBrowserApp {
                     self.last_error = Some(msg);
                     self.is_loading = false;
                     self.load_started_at = None;
+                    self.set_dom_fullscreen(ctx, false);
                 }
             }
         }
@@ -415,9 +436,58 @@ impl BorgorBrowserApp {
         self.send_cmd(GeckoCommand::SetDarkMode(self.settings.dark_mode));
     }
 
+    fn sync_os_fullscreen(&mut self, ctx: &egui::Context) {
+        let target = self.browser_fullscreen || self.dom_fullscreen;
+        if self.os_fullscreen != target {
+            self.os_fullscreen = target;
+            self.refocus_gecko_frames = 4;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(target));
+            ctx.request_repaint();
+        }
+    }
+
+    fn set_dom_fullscreen(&mut self, ctx: &egui::Context, active: bool) {
+        if self.dom_fullscreen == active {
+            return;
+        }
+        self.dom_fullscreen = active;
+        if active {
+            if self.show_find {
+                self.show_find = false;
+                self.find_result = None;
+                self.send_cmd(GeckoCommand::ClearFind);
+            }
+            self.drawer_tab = None;
+            self.address_focused = false;
+            self.request_address_focus = false;
+            self.request_find_focus = false;
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            self.refocus_gecko_frames = 4;
+        }
+        self.sync_os_fullscreen(ctx);
+        ctx.request_repaint();
+    }
+
+    fn exit_dom_fullscreen(&mut self, ctx: &egui::Context) {
+        let was_active = self.dom_fullscreen;
+        self.set_dom_fullscreen(ctx, false);
+        if was_active {
+            self.send_cmd(GeckoCommand::ExitDomFullscreen);
+        }
+    }
+
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
-        self.fullscreen = !self.fullscreen;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        if self.dom_fullscreen {
+            self.browser_fullscreen = false;
+            self.exit_dom_fullscreen(ctx);
+        } else {
+            self.browser_fullscreen = !self.browser_fullscreen;
+            self.sync_os_fullscreen(ctx);
+        }
     }
 
     fn toggle_drawer(&mut self, tab: DrawerTab) {
@@ -604,8 +674,13 @@ impl BorgorBrowserApp {
                     });
                 }
             }
+            "exit_dom_fullscreen" => {
+                self.exit_dom_fullscreen(ctx);
+            }
             "escape" => {
-                if self.show_find {
+                if self.dom_fullscreen {
+                    self.exit_dom_fullscreen(ctx);
+                } else if self.show_find {
                     self.show_find = false;
                     self.find_result = None;
                     self.send_cmd(GeckoCommand::ClearFind);
@@ -617,7 +692,7 @@ impl BorgorBrowserApp {
                     if let Some(emb) = &self.embedder {
                         emb.focus_gecko();
                     }
-                } else if self.fullscreen {
+                } else if self.browser_fullscreen {
                     self.toggle_fullscreen(ctx);
                 } else if self.is_loading {
                     self.send_cmd(GeckoCommand::Stop);
@@ -1346,7 +1421,7 @@ impl BorgorBrowserApp {
                         self.toggle_dark_mode(&ctx);
                     }
 
-                    let fs_icon = if self.fullscreen {
+                    let fs_icon = if self.browser_fullscreen {
                         Icon::ExitFullscreen
                     } else {
                         Icon::Fullscreen
@@ -1356,7 +1431,7 @@ impl BorgorBrowserApp {
                         btn_size,
                         fs_icon,
                         true,
-                        self.fullscreen,
+                        self.browser_fullscreen,
                         p.accent,
                         p.text,
                         p.muted_text,
@@ -2377,12 +2452,21 @@ impl BorgorBrowserApp {
                     width: (rect.width() * ppp).round().max(1.0) as u32,
                     height: (rect.height() * ppp).round().max(1.0) as u32,
                 };
+                self.last_viewport_rect = Some(pixel_rect);
 
                 if let (Some(emb), Some(pid)) = (self.embedder.as_mut(), self.gecko_pid) {
                     if !emb.is_attached() {
                         match emb.try_attach(pid, pixel_rect) {
                             Ok(true) => {
                                 self.embed_error = None;
+                                self.refocus_gecko_frames = 4;
+                                let wants_kb = !self.dom_fullscreen
+                                    && (ctx.egui_wants_keyboard_input()
+                                        || self.request_address_focus
+                                        || self.request_find_focus);
+                                if !wants_kb {
+                                    emb.focus_gecko();
+                                }
                                 ctx.request_repaint();
                             }
                             Ok(false) => {
@@ -2396,12 +2480,28 @@ impl BorgorBrowserApp {
                         if let Err(err) = emb.sync_geometry(pixel_rect) {
                             self.embed_error = Some(err);
                         }
-                        let wants_kb = ctx.egui_wants_keyboard_input()
-                            || self.request_address_focus
-                            || self.request_find_focus;
+                        if emb.is_settling() {
+                            ctx.request_repaint_after(Duration::from_millis(35));
+                        }
+                        let window_just_focused = ctx.input(|i| {
+                            i.events
+                                .iter()
+                                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+                        });
+                        let wants_kb = !self.dom_fullscreen
+                            && (ctx.egui_wants_keyboard_input()
+                                || self.request_address_focus
+                                || self.request_find_focus);
                         emb.set_input_shield(wants_kb, pixel_rect);
                         if wants_kb {
-                            ctx.request_repaint_after(Duration::from_millis(35));
+                            self.refocus_gecko_frames = 0;
+                            ctx.request_repaint_after(Duration::from_millis(12));
+                        } else if window_just_focused || self.refocus_gecko_frames > 0 {
+                            emb.focus_gecko();
+                            if self.refocus_gecko_frames > 0 {
+                                self.refocus_gecko_frames -= 1;
+                                ctx.request_repaint_after(Duration::from_millis(30));
+                            }
                         }
                     }
                 }
@@ -2437,28 +2537,65 @@ impl BorgorBrowserApp {
 }
 
 impl eframe::App for BorgorBrowserApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(emb) = self.embedder.as_mut() {
+            if emb.poll_shield_click() {
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                self.address_focused = false;
+                self.request_address_focus = false;
+                self.request_find_focus = false;
+            } else if emb.has_shield_armed() {
+                ctx.request_repaint_after(Duration::from_millis(12));
+            }
+        }
+        self.poll_backend_events(ctx);
+
+        if let (Some(emb), Some(pid)) = (self.embedder.as_mut(), self.gecko_pid)
+            && !emb.is_attached()
+        {
+            let fallback_rect = self.last_viewport_rect.unwrap_or(PixelRect {
+                x: 0,
+                y: 82,
+                width: 1240,
+                height: 714,
+            });
+            match emb.try_attach(pid, fallback_rect) {
+                Ok(true) => {
+                    self.embed_error = None;
+                    self.refocus_gecko_frames = 4;
+                    if !ctx.egui_wants_keyboard_input()
+                        && !self.request_address_focus
+                        && !self.request_find_focus
+                    {
+                        emb.focus_gecko();
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(false) => {
+                    ctx.request_repaint_after(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    self.embed_error = Some(err);
+                }
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if let Some(emb) = self.embedder.as_mut()
-            && emb.poll_shield_click()
-        {
-            ctx.memory_mut(|m| {
-                if let Some(id) = m.focused() {
-                    m.surrender_focus(id);
-                }
-            });
-            self.address_focused = false;
-            self.request_address_focus = false;
-            self.request_find_focus = false;
-        }
-        self.poll_backend_events(&ctx);
         self.handle_shortcuts(&ctx);
-        self.render_tab_bar(ui);
-        self.render_nav_bar(ui);
-        self.render_progress_bar(ui);
-        self.render_find_bar(ui);
-        self.render_drawer(ui);
-        self.render_status_bar(ui);
+        if !self.dom_fullscreen {
+            self.render_tab_bar(ui);
+            self.render_nav_bar(ui);
+            self.render_progress_bar(ui);
+            self.render_find_bar(ui);
+            self.render_drawer(ui);
+            self.render_status_bar(ui);
+        }
         self.render_viewport(ui);
     }
 

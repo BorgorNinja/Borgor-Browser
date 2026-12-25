@@ -30,6 +30,15 @@ try {
   const env = Cc["@mozilla.org/process/environment;1"].getService(Ci.nsIEnvironment);
   const ipcPort = env.get("BORGOR_IPC_PORT");
   const ipcToken = env.get("BORGOR_IPC_TOKEN");
+  const embedX11 = env.get("BORGOR_EMBED_X11") === "1";
+
+  try {
+    if (embedX11) {
+      Services.prefs.setBoolPref("full-screen-api.ignore-widgets", true);
+    } else {
+      Services.prefs.clearUserPref("full-screen-api.ignore-widgets");
+    }
+  } catch (_) {}
 
   if (ipcPort && ipcToken) {
     let attached = false;
@@ -139,6 +148,26 @@ try {
         }
       }
 
+      function isDomFullscreen() {
+        return Boolean(
+          win.document?.fullscreenElement ||
+          win.document?.documentElement?.hasAttribute("inDOMFullscreen")
+        );
+      }
+
+      let lastDomFs = false;
+      let lastDomFsExitTs = 0;
+      function syncDomFullscreen() {
+        const active = isDomFullscreen();
+        if (active !== lastDomFs) {
+          if (!active) {
+            lastDomFsExitTs = win.performance?.now ? win.performance.now() : 0;
+          }
+          lastDomFs = active;
+          send({ event: "dom_fullscreen", active });
+        }
+      }
+
       function buildState() {
         const gb = win.gBrowser;
         const sel = gb.selectedTab;
@@ -158,6 +187,7 @@ try {
             is_loading: Boolean(sel?.hasAttribute("busy") || b?.webProgress?.isLoadingDocument),
             can_go_back: Boolean(b?.canGoBack),
             can_go_forward: Boolean(b?.canGoForward),
+            dom_fullscreen: isDomFullscreen(),
           },
         };
       }
@@ -465,6 +495,16 @@ try {
           }
           return { triggered: true };
         }
+        if (cmd === "exit_dom_fullscreen") {
+          if (win.FullScreen?.exitDomFullScreen) {
+            win.FullScreen.exitDomFullScreen();
+          }
+          if (win.document?.fullscreenElement) {
+            await win.document.exitFullscreen().catch(() => {});
+          }
+          syncDomFullscreen();
+          return { dom_fullscreen: isDomFullscreen() };
+        }
         if (cmd === "quit") {
           Services.startup.quit(Ci.nsIAppStartup.eForceQuit);
           return { quitting: true };
@@ -476,6 +516,29 @@ try {
       win.gBrowser.tabContainer.addEventListener("TabClose", pushStateSoon);
       win.gBrowser.tabContainer.addEventListener("TabSelect", pushStateNow);
       win.gBrowser.tabContainer.addEventListener("TabAttrModified", pushStateSoon);
+
+      win.document.addEventListener(
+        "fullscreenchange",
+        () => win.setTimeout(syncDomFullscreen, 0),
+        true
+      );
+      win.addEventListener(
+        "MozDOMFullscreen:Entered",
+        () => win.setTimeout(syncDomFullscreen, 0),
+        true
+      );
+      win.addEventListener(
+        "MozDOMFullscreen:Exited",
+        () => win.setTimeout(syncDomFullscreen, 0),
+        true
+      );
+      try {
+        const fsObserver = new win.MutationObserver(syncDomFullscreen);
+        fsObserver.observe(win.document.documentElement, {
+          attributes: true,
+          attributeFilter: ["inDOMFullscreen"],
+        });
+      } catch (_) {}
 
       win.gBrowser.addTabsProgressListener({
         onLocationChange(aBrowser, aWebProgress) {
@@ -499,7 +562,14 @@ try {
         "keydown",
         (ev) => {
           if (!ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey && ev.key === "Escape") {
-            send({ event: "shortcut", action: "escape" });
+            const now = win.performance?.now ? win.performance.now() : 0;
+            const recentlyExitedDomFs =
+              lastDomFsExitTs > 0 && now >= lastDomFsExitTs && now - lastDomFsExitTs < 250;
+            if (isDomFullscreen() || lastDomFs || recentlyExitedDomFs) {
+              send({ event: "shortcut", action: "exit_dom_fullscreen" });
+            } else {
+              send({ event: "shortcut", action: "escape" });
+            }
             return;
           }
           const action = mapKeyShortcut(ev);
@@ -625,6 +695,8 @@ pub struct TabSnapshot {
     pub is_loading: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    #[serde(default)]
+    pub dom_fullscreen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -679,6 +751,7 @@ pub enum IpcPushEvent {
         tabs: Vec<RawTabInfo>,
         snapshot: TabSnapshot,
     },
+    DomFullscreen(bool),
     Shortcut(String),
     Error(String),
     Closed,
@@ -1149,6 +1222,11 @@ impl GeckoIpcConnection {
         Ok(())
     }
 
+    pub fn exit_dom_fullscreen(&mut self) -> Result<(), GeckoIpcError> {
+        self.request("exit_dom_fullscreen", json!({}))?;
+        Ok(())
+    }
+
     pub fn quit(&mut self) -> Result<(), GeckoIpcError> {
         self.request("quit", json!({}))?;
         Ok(())
@@ -1173,6 +1251,10 @@ fn parse_push_event(val: Value) -> Option<IpcPushEvent> {
                 snapshot,
             })
         }
+        "dom_fullscreen" => val
+            .get("active")
+            .and_then(Value::as_bool)
+            .map(IpcPushEvent::DomFullscreen),
         "shortcut" => val
             .get("action")
             .and_then(Value::as_str)
@@ -1207,5 +1289,27 @@ mod tests {
         assert!(auto.contains("borgor.cfg"));
         assert!(auto.contains("sandbox_enabled\", false"));
         assert!(cfg.starts_with("// "));
+        assert!(cfg.contains("full-screen-api.ignore-widgets"));
+        assert!(cfg.contains("exit_dom_fullscreen"));
+    }
+
+    #[test]
+    fn parses_dom_fullscreen_events_and_snapshot_default() {
+        let enter = parse_push_event(json!({ "event": "dom_fullscreen", "active": true }));
+        assert!(matches!(enter, Some(IpcPushEvent::DomFullscreen(true))));
+
+        let exit = parse_push_event(json!({ "event": "dom_fullscreen", "active": false }));
+        assert!(matches!(exit, Some(IpcPushEvent::DomFullscreen(false))));
+
+        let snap: TabSnapshot = serde_json::from_value(json!({
+            "handle": "tab-1",
+            "url": "https://example.com",
+            "title": "Example",
+            "is_loading": false,
+            "can_go_back": true,
+            "can_go_forward": false
+        }))
+        .unwrap();
+        assert!(!snap.dom_fullscreen);
     }
 }

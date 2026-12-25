@@ -1,9 +1,11 @@
+use std::time::{Duration, Instant};
+
 use raw_window_handle::RawWindowHandle;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, InputFocus,
-    MapState, PropMode, StackMode, Window, WindowClass,
+    Allow, Atom, AtomEnum, ButtonIndex, ChangeWindowAttributesAux, ConfigureWindowAux,
+    ConnectionExt, EventMask, GrabMode, InputFocus, MapState, ModMask, PropMode, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -29,11 +31,12 @@ pub struct X11Embedder {
     root: Window,
     parent_win: Window,
     gecko_win: Option<Window>,
-    shield_win: Window,
-    shield_mapped: bool,
-    shield_rect: Option<PixelRect>,
+    shield_armed: bool,
     last_rect: Option<PixelRect>,
+    needs_remap: bool,
+    attached_at: Option<Instant>,
     atom_net_wm_pid: Atom,
+    atom_net_wm_state: Atom,
     atom_motif_wm_hints: Atom,
 }
 
@@ -50,6 +53,13 @@ impl X11Embedder {
             .map_err(|e| e.to_string())?
             .atom;
 
+        let atom_net_wm_state = conn
+            .intern_atom(false, b"_NET_WM_STATE")
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?
+            .atom;
+
         let atom_motif_wm_hints = conn
             .intern_atom(false, b"_MOTIF_WM_HINTS")
             .map_err(|e| e.to_string())?
@@ -57,24 +67,6 @@ impl X11Embedder {
             .map_err(|e| e.to_string())?
             .atom;
 
-        let shield_win = conn.generate_id().map_err(|e| e.to_string())?;
-        let shield_aux = CreateWindowAux::new()
-            .event_mask(EventMask::BUTTON_PRESS)
-            .override_redirect(1);
-        conn.create_window(
-            0,
-            shield_win,
-            parent_win,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_ONLY,
-            x11rb::COPY_FROM_PARENT,
-            &shield_aux,
-        )
-        .map_err(|e| format!("failed creating X11 input shield window: {e}"))?;
         let _ = conn.flush();
 
         Ok(Self {
@@ -82,17 +74,54 @@ impl X11Embedder {
             root,
             parent_win,
             gecko_win: None,
-            shield_win,
-            shield_mapped: false,
-            shield_rect: None,
+            shield_armed: false,
             last_rect: None,
+            needs_remap: false,
+            attached_at: None,
             atom_net_wm_pid,
+            atom_net_wm_state,
             atom_motif_wm_hints,
         })
     }
 
+    pub fn parent_window(&self) -> Window {
+        self.parent_win
+    }
+
     pub fn is_attached(&self) -> bool {
         self.gecko_win.is_some()
+    }
+
+    pub fn is_settling(&self) -> bool {
+        self.attached_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(800))
+    }
+
+    pub fn has_shield_armed(&self) -> bool {
+        self.shield_armed
+    }
+
+    fn disarm_click_shield(&mut self) {
+        if self.shield_armed {
+            if let Some(win) = self.gecko_win {
+                let _ = self
+                    .conn
+                    .ungrab_button(ButtonIndex::ANY, win, ModMask::ANY);
+            }
+            let _ = self
+                .conn
+                .allow_events(Allow::ASYNC_POINTER, x11rb::CURRENT_TIME);
+            let _ = self.conn.flush();
+            self.shield_armed = false;
+        }
+    }
+
+    pub fn detach(&mut self) {
+        self.disarm_click_shield();
+        self.gecko_win = None;
+        self.last_rect = None;
+        self.needs_remap = false;
+        self.attached_at = None;
     }
 
     pub fn gecko_window(&self) -> Option<Window> {
@@ -100,7 +129,7 @@ impl X11Embedder {
     }
 
     /// Searches the X11 tree for Firefox's main mapped window belonging to `pid`
-    /// and reparents it inside `self.parent_win` at `rect`.
+    /// and adopts or reparents it inside `self.parent_win` at `rect`.
     pub fn try_attach(&mut self, pid: u32, rect: PixelRect) -> Result<bool, String> {
         if self.gecko_win.is_some() {
             return Ok(true);
@@ -109,16 +138,31 @@ impl X11Embedder {
             return Ok(false);
         };
 
+        let already_parented = self
+            .conn
+            .query_tree(candidate)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|t| t.parent == self.parent_win);
+
+        let _ = self.conn.change_window_attributes(
+            candidate,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+        );
         self.strip_wm_decorations(candidate)?;
-        let _ = self.conn.unmap_window(candidate);
-        self.conn
-            .reparent_window(
-                candidate,
-                self.parent_win,
-                rect.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                rect.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            )
-            .map_err(|e| format!("X11 reparent_window failed: {e}"))?;
+        let _ = self.conn.delete_property(candidate, self.atom_net_wm_state);
+
+        if !already_parented {
+            let _ = self.conn.unmap_window(candidate);
+            self.conn
+                .reparent_window(
+                    candidate,
+                    self.parent_win,
+                    rect.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    rect.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                )
+                .map_err(|e| format!("X11 reparent_window failed: {e}"))?;
+        }
 
         let aux = ConfigureWindowAux::new()
             .x(rect.x)
@@ -140,6 +184,8 @@ impl X11Embedder {
 
         self.gecko_win = Some(candidate);
         self.last_rect = Some(rect);
+        self.needs_remap = false;
+        self.attached_at = Some(Instant::now());
         Ok(true)
     }
 
@@ -150,7 +196,33 @@ impl X11Embedder {
         if rect.width == 0 || rect.height == 0 {
             return Ok(());
         }
-        if self.last_rect == Some(rect) {
+
+        let mut must_remap = self.needs_remap;
+        if !must_remap && self.is_settling() {
+            if let Ok(cookie) = self.conn.get_window_attributes(win)
+                && let Ok(attrs) = cookie.reply()
+                && attrs.map_state != MapState::VIEWABLE
+            {
+                must_remap = true;
+            }
+            if let Ok(cookie) = self.conn.query_tree(win)
+                && let Ok(tree) = cookie.reply()
+                && tree.parent != self.parent_win
+            {
+                let _ = self.strip_wm_decorations(win);
+                let _ = self.conn.reparent_window(
+                    win,
+                    self.parent_win,
+                    rect.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    rect.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                );
+                must_remap = true;
+                self.last_rect = None;
+            }
+        }
+
+        let geometry_changed = self.last_rect != Some(rect);
+        if !geometry_changed && !must_remap {
             return Ok(());
         }
 
@@ -164,6 +236,12 @@ impl X11Embedder {
         self.conn
             .configure_window(win, &aux)
             .map_err(|e| format!("X11 configure_window failed: {e}"))?;
+
+        if must_remap {
+            let _ = self.conn.map_window(win);
+            self.needs_remap = false;
+        }
+
         self.conn
             .flush()
             .map_err(|e| format!("X11 flush failed: {e}"))?;
@@ -187,48 +265,114 @@ impl X11Embedder {
         }
     }
 
-    pub fn set_input_shield(&mut self, active: bool, rect: PixelRect) {
-        if active && self.gecko_win.is_some() {
-            if !self.shield_mapped || self.shield_rect != Some(rect) {
-                let aux = ConfigureWindowAux::new()
-                    .x(rect.x)
-                    .y(rect.y)
-                    .width(rect.width.max(1))
-                    .height(rect.height.max(1))
-                    .stack_mode(StackMode::ABOVE);
-                let _ = self.conn.configure_window(self.shield_win, &aux);
-                self.shield_rect = Some(rect);
-            }
-            if !self.shield_mapped {
-                let _ = self.conn.map_window(self.shield_win);
-                self.shield_mapped = true;
+    pub fn set_input_shield(&mut self, active: bool, _rect: PixelRect) {
+        if active {
+            if !self.shield_armed
+                && let Some(win) = self.gecko_win
+            {
+                for button in [ButtonIndex::M1, ButtonIndex::M2, ButtonIndex::M3] {
+                    let _ = self.conn.grab_button(
+                        false,
+                        win,
+                        EventMask::BUTTON_PRESS,
+                        GrabMode::SYNC,
+                        GrabMode::ASYNC,
+                        x11rb::NONE,
+                        x11rb::NONE,
+                        button,
+                        ModMask::ANY,
+                    );
+                }
+                self.shield_armed = true;
                 self.focus_parent();
-            } else {
-                let _ = self.conn.flush();
             }
-        } else if self.shield_mapped {
-            let _ = self.conn.unmap_window(self.shield_win);
-            self.shield_mapped = false;
+        } else if self.shield_armed {
+            self.disarm_click_shield();
             self.focus_gecko();
         }
     }
 
     pub fn poll_shield_click(&mut self) -> bool {
         let mut clicked = false;
+        let mut reparent_back = false;
+        let mut flush_needed = false;
+
         while let Ok(Some(ev)) = self.conn.poll_for_event() {
-            if let Event::ButtonPress(bp) = ev
-                && bp.event == self.shield_win
-            {
-                clicked = true;
+            match ev {
+                Event::ButtonPress(bp) if Some(bp.event) == self.gecko_win => {
+                    if (1..=3).contains(&bp.detail) {
+                        clicked = true;
+                        if let Some(win) = self.gecko_win {
+                            let _ =
+                                self.conn
+                                    .ungrab_button(ButtonIndex::ANY, win, ModMask::ANY);
+                        }
+                        let _ = self.conn.allow_events(Allow::REPLAY_POINTER, bp.time);
+                        self.shield_armed = false;
+                        flush_needed = true;
+                    } else {
+                        let _ = self.conn.allow_events(Allow::ASYNC_POINTER, bp.time);
+                        flush_needed = true;
+                    }
+                }
+                Event::UnmapNotify(ev) if Some(ev.window) == self.gecko_win => {
+                    self.needs_remap = true;
+                }
+                Event::ReparentNotify(ev) if Some(ev.window) == self.gecko_win => {
+                    if ev.parent != self.parent_win {
+                        reparent_back = true;
+                        self.needs_remap = true;
+                        self.last_rect = None;
+                    }
+                }
+                Event::ConfigureNotify(ev) if Some(ev.window) == self.gecko_win => {
+                    let observed = PixelRect {
+                        x: i32::from(ev.x),
+                        y: i32::from(ev.y),
+                        width: u32::from(ev.width),
+                        height: u32::from(ev.height),
+                    };
+                    if self.last_rect.is_some_and(|expected| expected != observed) {
+                        self.last_rect = None;
+                    }
+                }
+                Event::DestroyNotify(ev) if Some(ev.window) == self.gecko_win => {
+                    self.disarm_click_shield();
+                    self.gecko_win = None;
+                    self.last_rect = None;
+                    self.needs_remap = false;
+                }
+                _ => {}
             }
         }
+
+        if reparent_back && let Some(win) = self.gecko_win {
+            let rect = self.last_rect.unwrap_or(PixelRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            });
+            let _ = self.strip_wm_decorations(win);
+            let _ = self.conn.reparent_window(
+                win,
+                self.parent_win,
+                rect.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                rect.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            );
+            let _ = self.conn.map_window(win);
+            flush_needed = true;
+        }
+
         if clicked {
-            if self.shield_mapped {
-                let _ = self.conn.unmap_window(self.shield_win);
-                self.shield_mapped = false;
+            if flush_needed {
+                let _ = self.conn.flush();
             }
             self.focus_gecko();
+        } else if flush_needed {
+            let _ = self.conn.flush();
         }
+
         clicked
     }
 
@@ -249,8 +393,33 @@ impl X11Embedder {
 
     fn find_main_window_for_pid(&self, target_pid: u32) -> Result<Option<Window>, String> {
         let mut best: Option<(u64, Window)> = None;
-        self.scan_tree(self.root, 0, target_pid, &mut best)?;
+        self.scan_direct_children(self.parent_win, target_pid, &mut best)?;
+        if best.is_none() {
+            self.scan_tree(self.root, 0, target_pid, &mut best)?;
+        }
         Ok(best.map(|(_, win)| win))
+    }
+
+    fn scan_direct_children(
+        &self,
+        parent: Window,
+        target_pid: u32,
+        best: &mut Option<(u64, Window)>,
+    ) -> Result<(), String> {
+        let Ok(tree) = self.conn.query_tree(parent).map_err(|e| e.to_string()) else {
+            return Ok(());
+        };
+        let Ok(tree_reply) = tree.reply() else {
+            return Ok(());
+        };
+        for child in tree_reply.children {
+            if let Some(area) = self.inspect_candidate(child, target_pid)
+                && best.is_none_or(|(best_area, _)| area > best_area)
+            {
+                *best = Some((area, child));
+            }
+        }
+        Ok(())
     }
 
     fn scan_tree(
@@ -314,7 +483,7 @@ impl X11Embedder {
 
 impl Drop for X11Embedder {
     fn drop(&mut self) {
-        let _ = self.conn.destroy_window(self.shield_win);
+        self.disarm_click_shield();
         if let Some(win) = self.gecko_win.take() {
             let _ = self.conn.unmap_window(win);
         }

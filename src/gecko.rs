@@ -12,8 +12,65 @@ use crate::gecko_ipc::{
     AddonInfo, DownloadItem, FindResult, GeckoIpcConnection, GeckoIpcError, GeckoIpcListener,
     IpcPushEvent, RawTabInfo, TabSnapshot, sync_autoconfig_to_app_dir,
 };
-use crate::settings::{BrowserSettings, StartupMode};
+use crate::settings::{BrowserSettings, StartupMode, data_root_dir};
 use crate::start_page::write_start_page;
+
+#[cfg(target_os = "linux")]
+const X11_PREEMBED_SHIM_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/libborgor_x11_shim.so"));
+
+#[cfg(target_os = "linux")]
+fn write_x11_preembed_shim_in(dir: &Path, filename: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+    let target = dir.join(filename);
+    if let Ok(meta) = fs::metadata(&target)
+        && meta.is_file()
+        && meta.len() == X11_PREEMBED_SHIM_BYTES.len() as u64
+    {
+        return Some(target);
+    }
+
+    let tmp = dir.join(format!(".{filename}.{}.tmp", std::process::id()));
+    if fs::write(&tmp, X11_PREEMBED_SHIM_BYTES).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    if fs::rename(&tmp, &target).is_ok() || target.is_file() {
+        let _ = fs::remove_file(&tmp);
+        return Some(target);
+    }
+    let _ = fs::remove_file(&tmp);
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_x11_preembed_shim(profile_path: &Path) -> Option<PathBuf> {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in X11_PREEMBED_SHIM_BYTES {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let filename = format!("libborgor_x11_shim_{hash:016x}.so");
+
+    let candidate_dirs = [
+        data_root_dir().join("runtime"),
+        profile_path.to_path_buf(),
+        std::env::temp_dir(),
+    ];
+
+    for dir in candidate_dirs {
+        if let Some(target) = write_x11_preembed_shim_in(&dir, &filename) {
+            return Some(target);
+        }
+    }
+
+    None
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabInfo {
@@ -57,6 +114,7 @@ pub enum GeckoCommand {
     ViewSource,
     PrintPage,
     SavePage,
+    ExitDomFullscreen,
     Shutdown,
 }
 
@@ -75,6 +133,7 @@ pub enum GeckoEvent {
         snapshot: TabSnapshot,
         tabs: Vec<TabInfo>,
     },
+    DomFullscreen(bool),
     AddonsUpdated(Vec<AddonInfo>),
     AddonMessage(String),
     DownloadsUpdated(Vec<DownloadItem>),
@@ -188,6 +247,31 @@ impl GeckoProcess {
         if options.embed_x11 {
             cmd.env("GDK_BACKEND", "x11");
             cmd.env("MOZ_ENABLE_WAYLAND", "0");
+            cmd.env("BORGOR_EMBED_X11", "1");
+            if std::env::var_os("MOZ_USE_XINPUT2").is_none() {
+                cmd.env("MOZ_USE_XINPUT2", "1");
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(parent_xid) = options.x11_parent_window
+                && let Some(shim_path) = ensure_x11_preembed_shim(&profile_path)
+            {
+                let ld_preload = match std::env::var("LD_PRELOAD") {
+                    Ok(existing) if !existing.trim().is_empty() => {
+                        format!("{}:{existing}", shim_path.display())
+                    }
+                    _ => shim_path.display().to_string(),
+                };
+                cmd.env("LD_PRELOAD", ld_preload);
+                cmd.env("BORGOR_PARENT_XID", format!("0x{parent_xid:x}"));
+                if let Some([ix, iy, iw, ih]) = options.x11_initial_rect {
+                    cmd.env("BORGOR_INIT_X", ix.to_string());
+                    cmd.env("BORGOR_INIT_Y", iy.to_string());
+                    cmd.env("BORGOR_INIT_W", iw.max(100).to_string());
+                    cmd.env("BORGOR_INIT_H", ih.max(100).to_string());
+                }
+            }
+        } else {
+            cmd.env("BORGOR_EMBED_X11", "0");
         }
 
         let child = cmd.spawn().map_err(|e| {
@@ -602,6 +686,9 @@ fn drain_ipc_events(
                     },
                 );
             }
+            IpcPushEvent::DomFullscreen(active) => {
+                emit(event_tx, repaint_wake, GeckoEvent::DomFullscreen(active));
+            }
             IpcPushEvent::Shortcut(action) => {
                 emit(event_tx, repaint_wake, GeckoEvent::Shortcut(action));
             }
@@ -752,6 +839,7 @@ fn handle_command(
         GeckoCommand::ViewSource => client.view_source(),
         GeckoCommand::PrintPage => client.print_page(),
         GeckoCommand::SavePage => client.save_page(),
+        GeckoCommand::ExitDomFullscreen => client.exit_dom_fullscreen(),
         GeckoCommand::Shutdown => {
             let _ = client.quit();
             return false;
@@ -794,5 +882,21 @@ mod tests {
         let css = fs::read_to_string(dir.path().join("chrome").join("userChrome.css")).unwrap();
         assert!(css.contains("#navigator-toolbox"));
         assert!(css.contains("visibility: collapse"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn embedded_x11_preembed_shim_is_valid_elf_and_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let path = write_x11_preembed_shim_in(dir.path(), "shim.so").unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"\x7fELF"));
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0);
+
+        let path2 = write_x11_preembed_shim_in(dir.path(), "shim.so").unwrap();
+        assert_eq!(path, path2);
     }
 }

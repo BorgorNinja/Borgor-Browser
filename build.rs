@@ -10,6 +10,10 @@ const GECKO_EXPECTED_SHA256: &str =
     "3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31";
 
 fn main() {
+    println!("cargo:rerun-if-changed=src/x11_preembed_shim.c");
+    println!("cargo:rerun-if-env-changed=CC");
+    build_x11_preembed_shim();
+
     println!("cargo:rerun-if-env-changed=BORGOR_GECKO_ARCHIVE");
     println!("cargo:rerun-if-env-changed=BORGOR_GECKO_URL");
     println!("cargo:rerun-if-env-changed=BORGOR_GECKO_TAG");
@@ -173,3 +177,62 @@ fn compute_sha256(path: &Path) -> String {
         .trim()
         .to_ascii_lowercase()
 }
+
+fn build_x11_preembed_shim() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return;
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR unset"));
+    let src = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR unset"))
+        .join("src")
+        .join("x11_preembed_shim.c");
+    let dst = out_dir.join("libborgor_x11_shim.so");
+
+    let mut candidates = Vec::new();
+    if let Ok(cc) = env::var("CC")
+        && !cc.trim().is_empty()
+    {
+        candidates.push(cc);
+    }
+    candidates.push("cc".to_string());
+    candidates.push("gcc".to_string());
+    candidates.push("clang".to_string());
+
+    let mut last_err = String::new();
+    for compiler in candidates {
+        match Command::new(&compiler)
+            .args([
+                "-shared",
+                "-fPIC",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                &src.to_string_lossy(),
+                "-ldl",
+                "-o",
+                &dst.to_string_lossy(),
+            ])
+            .output()
+        {
+            Ok(out) if out.status.success() => return,
+            Ok(out) => {
+                last_err = format!(
+                    "{compiler} failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            Err(err) => {
+                last_err = format!("failed running {compiler}: {err}");
+            }
+        }
+    }
+
+    panic!(
+        "failed compiling X11 pre-embed shim {}: {last_err}",
+        src.display()
+    );
+}
+

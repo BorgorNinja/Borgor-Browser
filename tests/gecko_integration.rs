@@ -264,12 +264,13 @@ fn bundled_gecko_autoconfig_zero_webdriver_tabs_addons_find_devtools_and_setting
             .any(|a| a.id == "borgor-test-ext@example.org")
     );
 
-    // 4. Test Zoom, Settings, DevTools toggle, Clear Data, Clean Quit
+    // 4. Test Zoom, Settings, DevTools toggle, DOM fullscreen exit IPC, Clear Data, Clean Quit
     client.set_zoom(1.2).unwrap();
     client.set_zoom(1.0).unwrap();
     client.apply_settings(&settings).unwrap();
     client.toggle_devtools().unwrap();
     client.toggle_devtools().unwrap();
+    client.exit_dom_fullscreen().unwrap();
     client.clear_data().unwrap();
     let _ = client.quit();
 
