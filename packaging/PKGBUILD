@@ -1,0 +1,36 @@
+# Maintainer: BorgorNinja
+pkgname=borgor-browser-bin
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Native Rust desktop browser powered by bundled Mozilla Gecko"
+arch=('x86_64')
+url="https://github.com/BorgorNinja/Borgor-Browser"
+license=('MIT')
+provides=('borgor-browser')
+conflicts=('borgor-browser')
+depends=(
+  'gtk3'
+  'dbus-glib'
+  'alsa-lib'
+  'libx11'
+  'libxcb'
+  'libxcomposite'
+  'libxdamage'
+  'libxext'
+  'libxfixes'
+  'libxrandr'
+  'libxtst'
+  'libxkbcommon'
+  'libglvnd'
+  'nss'
+  'ca-certificates'
+)
+source=("borgor-browser-${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "${srcdir}/borgor-browser-${pkgver}-linux-x86_64"
+  install -Dm755 "borgor-browser" "${pkgdir}/usr/bin/borgor-browser"
+  install -Dm644 "borgor-browser.desktop" "${pkgdir}/usr/share/applications/borgor-browser.desktop"
+  install -Dm644 "borgor-browser.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/borgor-browser.svg"
+}

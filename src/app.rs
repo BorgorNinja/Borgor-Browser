@@ -11,7 +11,7 @@ use crate::config::LaunchOptions;
 use crate::gecko::{GeckoBackend, GeckoCommand, GeckoEvent, TabInfo};
 use crate::history::HistoryStore;
 use crate::icons::{Icon, icon_button, paint_icon};
-use crate::marionette::{AddonInfo, DownloadItem, FindResult};
+use crate::gecko_ipc::{AddonInfo, DownloadItem, FindResult};
 use crate::settings::{BrowserSettings, SearchEngine, StartupMode};
 use crate::start_page::is_start_page_url;
 use crate::url_util::normalize_with_engine;
@@ -40,6 +40,7 @@ pub struct BorgorBrowserApp {
     last_error: Option<String>,
 
     tabs: Vec<TabInfo>,
+    closed_tabs: Vec<(String, String)>,
     active_handle: String,
     current_url: String,
     current_title: String,
@@ -154,6 +155,7 @@ impl BorgorBrowserApp {
             engine_status: "Starting Gecko engine...".to_string(),
             last_error: None,
             tabs: Vec::new(),
+            closed_tabs: Vec::new(),
             active_handle: String::new(),
             current_url: initial_url.clone(),
             current_title: "Borgor Browser".to_string(),
@@ -359,6 +361,9 @@ impl BorgorBrowserApp {
                     self.settings_status =
                         Some("Cleared history, cookies, and Gecko cache".to_string());
                 }
+                GeckoEvent::Shortcut(action) => {
+                    self.apply_shortcut_action(ctx, &action);
+                }
                 GeckoEvent::Error(err) => {
                     self.last_error = Some(err.clone());
                     self.engine_status = err;
@@ -454,147 +459,344 @@ impl BorgorBrowserApp {
         }
     }
 
+    fn close_tab_with_history(&mut self, handle: &str) {
+        if self.tabs.len() <= 1 || handle.is_empty() {
+            return;
+        }
+        if let Some(tab) = self.tabs.iter().find(|t| t.handle == handle)
+            && !tab.url.is_empty()
+        {
+            self.closed_tabs
+                .push((tab.title.clone(), tab.url.clone()));
+            if self.closed_tabs.len() > 25 {
+                let overflow = self.closed_tabs.len() - 25;
+                self.closed_tabs.drain(0..overflow);
+            }
+        }
+        self.send_cmd(GeckoCommand::CloseTab(handle.to_string()));
+    }
+
+    fn cycle_tab(&mut self, delta: isize) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let len = self.tabs.len() as isize;
+        let current = self
+            .tabs
+            .iter()
+            .position(|t| t.handle == self.active_handle)
+            .unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(len) as usize;
+        if let Some(tab) = self.tabs.get(next) {
+            self.send_cmd(GeckoCommand::SwitchTab(tab.handle.clone()));
+        }
+    }
+
+    fn select_tab_index(&mut self, index: Option<usize>) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let target = match index {
+            Some(i) => self.tabs.get(i),
+            None => self.tabs.last(),
+        };
+        if let Some(tab) = target {
+            self.send_cmd(GeckoCommand::SwitchTab(tab.handle.clone()));
+        }
+    }
+
+    fn apply_shortcut_action(&mut self, ctx: &egui::Context, action: &str) {
+        match action {
+            "new_tab" => self.send_cmd(GeckoCommand::NewTab(None)),
+            "close_tab" => {
+                let handle = self.active_handle.clone();
+                self.close_tab_with_history(&handle);
+            }
+            "reopen_tab" => {
+                if let Some((_title, url)) = self.closed_tabs.pop() {
+                    self.send_cmd(GeckoCommand::NewTab(Some(url)));
+                }
+            }
+            "next_tab" => self.cycle_tab(1),
+            "prev_tab" => self.cycle_tab(-1),
+            "tab_index_1" => self.select_tab_index(Some(0)),
+            "tab_index_2" => self.select_tab_index(Some(1)),
+            "tab_index_3" => self.select_tab_index(Some(2)),
+            "tab_index_4" => self.select_tab_index(Some(3)),
+            "tab_index_5" => self.select_tab_index(Some(4)),
+            "tab_index_6" => self.select_tab_index(Some(5)),
+            "tab_index_7" => self.select_tab_index(Some(6)),
+            "tab_index_8" => self.select_tab_index(Some(7)),
+            "tab_index_last" => self.select_tab_index(None),
+            "focus_url" => {
+                self.request_address_focus = true;
+                if let Some(emb) = &self.embedder {
+                    emb.focus_parent();
+                }
+            }
+            "reload" => {
+                self.is_loading = true;
+                self.load_started_at = Some(Instant::now());
+                self.send_cmd(GeckoCommand::Reload);
+            }
+            "hard_reload" => {
+                self.is_loading = true;
+                self.load_started_at = Some(Instant::now());
+                self.send_cmd(GeckoCommand::HardReload);
+            }
+            "stop" => {
+                if self.is_loading {
+                    self.send_cmd(GeckoCommand::Stop);
+                }
+            }
+            "back" => {
+                if self.can_go_back {
+                    self.send_cmd(GeckoCommand::Back);
+                }
+            }
+            "forward" => {
+                if self.can_go_forward {
+                    self.send_cmd(GeckoCommand::Forward);
+                }
+            }
+            "home" => {
+                self.is_loading = true;
+                self.load_started_at = Some(Instant::now());
+                self.send_cmd(GeckoCommand::OpenHome);
+            }
+            "bookmark" => self.toggle_current_bookmark(),
+            "find" => {
+                self.show_find = true;
+                self.request_find_focus = true;
+                if let Some(emb) = &self.embedder {
+                    emb.focus_parent();
+                }
+            }
+            "find_next" => {
+                if !self.show_find {
+                    self.show_find = true;
+                    self.request_find_focus = true;
+                    if let Some(emb) = &self.embedder {
+                        emb.focus_parent();
+                    }
+                } else if !self.find_query.is_empty() {
+                    self.send_cmd(GeckoCommand::FindInPage {
+                        query: self.find_query.clone(),
+                        backwards: false,
+                        case_sensitive: self.find_case_sensitive,
+                        again: true,
+                    });
+                }
+            }
+            "find_prev" => {
+                if !self.show_find {
+                    self.show_find = true;
+                    self.request_find_focus = true;
+                    if let Some(emb) = &self.embedder {
+                        emb.focus_parent();
+                    }
+                } else if !self.find_query.is_empty() {
+                    self.send_cmd(GeckoCommand::FindInPage {
+                        query: self.find_query.clone(),
+                        backwards: true,
+                        case_sensitive: self.find_case_sensitive,
+                        again: true,
+                    });
+                }
+            }
+            "escape" => {
+                if self.show_find {
+                    self.show_find = false;
+                    self.find_result = None;
+                    self.send_cmd(GeckoCommand::ClearFind);
+                    if let Some(emb) = &self.embedder {
+                        emb.focus_gecko();
+                    }
+                } else if self.drawer_tab.is_some() {
+                    self.drawer_tab = None;
+                    if let Some(emb) = &self.embedder {
+                        emb.focus_gecko();
+                    }
+                } else if self.fullscreen {
+                    self.toggle_fullscreen(ctx);
+                } else if self.is_loading {
+                    self.send_cmd(GeckoCommand::Stop);
+                }
+            }
+            "drawer_bookmarks" => self.toggle_drawer(DrawerTab::Bookmarks),
+            "drawer_history" => self.toggle_drawer(DrawerTab::History),
+            "drawer_downloads" => self.toggle_drawer(DrawerTab::Downloads),
+            "drawer_addons" => self.toggle_drawer(DrawerTab::Addons),
+            "drawer_settings" => self.toggle_drawer(DrawerTab::Settings),
+            "fullscreen" => self.toggle_fullscreen(ctx),
+            "zoom_in" => {
+                self.zoom_factor = (self.zoom_factor + 0.1).min(2.5);
+                self.send_cmd(GeckoCommand::SetZoom(self.zoom_factor));
+            }
+            "zoom_out" => {
+                self.zoom_factor = (self.zoom_factor - 0.1).max(0.5);
+                self.send_cmd(GeckoCommand::SetZoom(self.zoom_factor));
+            }
+            "zoom_reset" => {
+                self.zoom_factor = 1.0;
+                self.send_cmd(GeckoCommand::SetZoom(self.zoom_factor));
+            }
+            "toggle_devtools" => self.send_cmd(GeckoCommand::ToggleDevTools),
+            "view_source" => self.send_cmd(GeckoCommand::ViewSource),
+            "print_page" => self.send_cmd(GeckoCommand::PrintPage),
+            "save_page" => self.send_cmd(GeckoCommand::SavePage),
+            "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            _ => {}
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let mut trigger_new_tab = false;
-        let mut trigger_close_tab = false;
-        let mut trigger_focus_url = false;
-        let mut trigger_reload = false;
-        let mut trigger_back = false;
-        let mut trigger_forward = false;
-        let mut trigger_bookmark = false;
-        let mut trigger_find = false;
-        let mut trigger_close_find = false;
-        let mut trigger_drawer: Option<DrawerTab> = None;
-        let mut trigger_fullscreen = false;
-        let mut trigger_zoom_in = false;
-        let mut trigger_zoom_out = false;
-        let mut trigger_zoom_reset = false;
+        let mut actions: Vec<&'static str> = Vec::new();
+        let ctrl_shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
 
         ctx.input_mut(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
 
-            if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::T) {
-                trigger_new_tab = true;
+            if ctrl && shift && i.consume_key(ctrl_shift, Key::T) {
+                actions.push("reopen_tab");
+            } else if ctrl && (i.consume_key(egui::Modifiers::CTRL, Key::T) || i.consume_key(egui::Modifiers::CTRL, Key::N)) {
+                actions.push("new_tab");
             }
             if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::W) {
-                trigger_close_tab = true;
+                actions.push("close_tab");
             }
-            if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::L) {
-                trigger_focus_url = true;
+            if ctrl && shift && i.consume_key(ctrl_shift, Key::Tab) {
+                actions.push("prev_tab");
+            } else if ctrl && (i.consume_key(egui::Modifiers::CTRL, Key::Tab) || i.consume_key(egui::Modifiers::CTRL, Key::PageDown)) {
+                actions.push("next_tab");
             }
-            if (ctrl && i.consume_key(egui::Modifiers::CTRL, Key::R))
+            if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::PageUp) {
+                actions.push("prev_tab");
+            }
+
+            if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Num1) {
+                actions.push("tab_index_1");
+            } else if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Num2) {
+                actions.push("tab_index_2");
+            } else if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Num3) {
+                actions.push("tab_index_3");
+            } else if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Num4) {
+                actions.push("tab_index_4");
+            } else if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Num5) {
+                actions.push("tab_index_5");
+            } else if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Num6) {
+                actions.push("tab_index_6");
+            } else if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Num7) {
+                actions.push("tab_index_7");
+            } else if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Num8) {
+                actions.push("tab_index_8");
+            } else if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Num9) {
+                actions.push("tab_index_last");
+            }
+
+            if (ctrl && i.consume_key(egui::Modifiers::CTRL, Key::L))
+                || (alt && i.consume_key(egui::Modifiers::ALT, Key::D))
+                || i.consume_key(egui::Modifiers::NONE, Key::F6)
+            {
+                actions.push("focus_url");
+            }
+
+            if (ctrl && shift && i.consume_key(ctrl_shift, Key::R))
+                || (ctrl && i.consume_key(egui::Modifiers::CTRL, Key::F5))
+                || (shift && i.consume_key(egui::Modifiers::SHIFT, Key::F5))
+            {
+                actions.push("hard_reload");
+            } else if (ctrl && i.consume_key(egui::Modifiers::CTRL, Key::R))
                 || i.consume_key(egui::Modifiers::NONE, Key::F5)
             {
-                trigger_reload = true;
+                actions.push("reload");
             }
+
             if alt && i.consume_key(egui::Modifiers::ALT, Key::ArrowLeft) {
-                trigger_back = true;
+                actions.push("back");
             }
             if alt && i.consume_key(egui::Modifiers::ALT, Key::ArrowRight) {
-                trigger_forward = true;
+                actions.push("forward");
+            }
+            if alt && i.consume_key(egui::Modifiers::ALT, Key::Home) {
+                actions.push("home");
             }
             if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::D) {
-                trigger_bookmark = true;
+                actions.push("bookmark");
             }
             if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::F) {
-                trigger_find = true;
+                actions.push("find");
             }
-            if self.show_find && i.consume_key(egui::Modifiers::NONE, Key::Escape) {
-                trigger_close_find = true;
+            if (ctrl && shift && i.consume_key(ctrl_shift, Key::G))
+                || (shift && i.consume_key(egui::Modifiers::SHIFT, Key::F3))
+            {
+                actions.push("find_prev");
+            } else if (ctrl && i.consume_key(egui::Modifiers::CTRL, Key::G))
+                || i.consume_key(egui::Modifiers::NONE, Key::F3)
+            {
+                actions.push("find_next");
             }
-            if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::B) {
-                trigger_drawer = Some(DrawerTab::Bookmarks);
+
+            if !ctrl && !alt && !shift && !self.address_focused && i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                actions.push("escape");
+            }
+
+            if (ctrl && i.consume_key(egui::Modifiers::CTRL, Key::B))
+                || (ctrl && shift && i.consume_key(ctrl_shift, Key::O))
+            {
+                actions.push("drawer_bookmarks");
             }
             if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::H) {
-                trigger_drawer = Some(DrawerTab::History);
+                actions.push("drawer_history");
             }
             if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::J) {
-                trigger_drawer = Some(DrawerTab::Downloads);
+                actions.push("drawer_downloads");
             }
-            if ctrl && shift && i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::A)
-            {
-                trigger_drawer = Some(DrawerTab::Addons);
+            if ctrl && shift && i.consume_key(ctrl_shift, Key::A) {
+                actions.push("drawer_addons");
             }
             if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Comma) {
-                trigger_drawer = Some(DrawerTab::Settings);
+                actions.push("drawer_settings");
             }
             if i.consume_key(egui::Modifiers::NONE, Key::F11) {
-                trigger_fullscreen = true;
+                actions.push("fullscreen");
             }
             if ctrl
                 && (i.consume_key(egui::Modifiers::CTRL, Key::Equals)
-                    || i.consume_key(egui::Modifiers::CTRL, Key::Plus))
+                    || i.consume_key(egui::Modifiers::CTRL, Key::Plus)
+                    || i.consume_key(ctrl_shift, Key::Plus))
             {
-                trigger_zoom_in = true;
+                actions.push("zoom_in");
             }
             if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Minus) {
-                trigger_zoom_out = true;
+                actions.push("zoom_out");
             }
             if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Num0) {
-                trigger_zoom_reset = true;
+                actions.push("zoom_reset");
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::F12)
+                || (ctrl && shift && i.consume_key(ctrl_shift, Key::I))
+            {
+                actions.push("toggle_devtools");
+            }
+            if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::U) {
+                actions.push("view_source");
+            }
+            if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::P) {
+                actions.push("print_page");
+            }
+            if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::S) {
+                actions.push("save_page");
+            }
+            if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Q) {
+                actions.push("quit");
             }
         });
 
-        if trigger_new_tab {
-            self.send_cmd(GeckoCommand::NewTab(None));
-        }
-        if trigger_close_tab && self.tabs.len() > 1 && !self.active_handle.is_empty() {
-            self.send_cmd(GeckoCommand::CloseTab(self.active_handle.clone()));
-        }
-        if trigger_focus_url {
-            self.request_address_focus = true;
-            if let Some(emb) = &self.embedder {
-                emb.focus_parent();
-            }
-        }
-        if trigger_reload {
-            self.is_loading = true;
-            self.load_started_at = Some(Instant::now());
-            self.send_cmd(GeckoCommand::Reload);
-        }
-        if trigger_back && self.can_go_back {
-            self.send_cmd(GeckoCommand::Back);
-        }
-        if trigger_forward && self.can_go_forward {
-            self.send_cmd(GeckoCommand::Forward);
-        }
-        if trigger_bookmark {
-            self.toggle_current_bookmark();
-        }
-        if trigger_find {
-            self.show_find = true;
-            self.request_find_focus = true;
-            if let Some(emb) = &self.embedder {
-                emb.focus_parent();
-            }
-        }
-        if trigger_close_find {
-            self.show_find = false;
-            self.find_result = None;
-            self.send_cmd(GeckoCommand::ClearFind);
-            if let Some(emb) = &self.embedder {
-                emb.focus_gecko();
-            }
-        }
-        if let Some(tab) = trigger_drawer {
-            self.toggle_drawer(tab);
-        }
-        if trigger_fullscreen {
-            self.toggle_fullscreen(ctx);
-        }
-        if trigger_zoom_in {
-            self.zoom_factor = (self.zoom_factor + 0.1).min(2.5);
-            self.send_cmd(GeckoCommand::SetZoom(self.zoom_factor));
-        }
-        if trigger_zoom_out {
-            self.zoom_factor = (self.zoom_factor - 0.1).max(0.5);
-            self.send_cmd(GeckoCommand::SetZoom(self.zoom_factor));
-        }
-        if trigger_zoom_reset {
-            self.zoom_factor = 1.0;
-            self.send_cmd(GeckoCommand::SetZoom(self.zoom_factor));
+        for action in actions {
+            self.apply_shortcut_action(ctx, action);
         }
     }
 
@@ -699,9 +901,7 @@ impl BorgorBrowserApp {
                                                         "Close Tab (Ctrl+W)",
                                                     );
                                                     if close_resp.clicked() {
-                                                        self.send_cmd(GeckoCommand::CloseTab(
-                                                            tab.handle.clone(),
-                                                        ));
+                                                        self.close_tab_with_history(&tab.handle);
                                                     }
                                                 }
                                             });
@@ -1229,13 +1429,15 @@ impl BorgorBrowserApp {
                         emb.focus_parent();
                     }
 
-                    let submit = resp.changed()
-                        || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                    let enter_pressed =
+                        resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let submit = resp.changed() || enter_pressed;
                     if submit {
                         self.send_cmd(GeckoCommand::FindInPage {
                             query: self.find_query.clone(),
                             backwards: false,
                             case_sensitive: self.find_case_sensitive,
+                            again: enter_pressed && !resp.changed(),
                         });
                     }
 
@@ -1249,7 +1451,7 @@ impl BorgorBrowserApp {
                         p.text,
                         p.muted_text,
                         p.hover_bg,
-                        "Previous match",
+                        "Previous match (Shift+F3 / Ctrl+Shift+G)",
                     )
                     .clicked()
                     {
@@ -1257,6 +1459,7 @@ impl BorgorBrowserApp {
                             query: self.find_query.clone(),
                             backwards: true,
                             case_sensitive: self.find_case_sensitive,
+                            again: true,
                         });
                     }
 
@@ -1270,7 +1473,7 @@ impl BorgorBrowserApp {
                         p.text,
                         p.muted_text,
                         p.hover_bg,
-                        "Next match",
+                        "Next match (F3 / Ctrl+G)",
                     )
                     .clicked()
                     {
@@ -1278,6 +1481,7 @@ impl BorgorBrowserApp {
                             query: self.find_query.clone(),
                             backwards: false,
                             case_sensitive: self.find_case_sensitive,
+                            again: true,
                         });
                     }
 
@@ -1291,6 +1495,7 @@ impl BorgorBrowserApp {
                             query: self.find_query.clone(),
                             backwards: false,
                             case_sensitive: self.find_case_sensitive,
+                            again: false,
                         });
                     }
 
@@ -2187,8 +2392,17 @@ impl BorgorBrowserApp {
                                 self.embed_error = Some(err);
                             }
                         }
-                    } else if let Err(err) = emb.sync_geometry(pixel_rect) {
-                        self.embed_error = Some(err);
+                    } else {
+                        if let Err(err) = emb.sync_geometry(pixel_rect) {
+                            self.embed_error = Some(err);
+                        }
+                        let wants_kb = ctx.egui_wants_keyboard_input()
+                            || self.request_address_focus
+                            || self.request_find_focus;
+                        emb.set_input_shield(wants_kb, pixel_rect);
+                        if wants_kb {
+                            ctx.request_repaint_after(Duration::from_millis(35));
+                        }
                     }
                 }
 
@@ -2225,6 +2439,18 @@ impl BorgorBrowserApp {
 impl eframe::App for BorgorBrowserApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(emb) = self.embedder.as_mut()
+            && emb.poll_shield_click()
+        {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            self.address_focused = false;
+            self.request_address_focus = false;
+            self.request_find_focus = false;
+        }
         self.poll_backend_events(&ctx);
         self.handle_shortcuts(&ctx);
         self.render_tab_bar(ui);
