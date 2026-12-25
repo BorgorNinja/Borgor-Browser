@@ -1,0 +1,18 @@
+[Desktop Entry]
+Name=Borgor Browser
+GenericName=Web Browser
+Comment=Modern Rust desktop browser powered by bundled Mozilla Gecko
+Exec=borgor-browser %U
+Icon=borgor-browser
+Terminal=false
+Type=Application
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;application/vnd.mozilla.xul+xml;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/ftp;
+StartupNotify=true
+StartupWMClass=borgor-browser
+Keywords=Internet;WWW;Browser;Web;Gecko;
+Actions=new-tab;
+
+[Desktop Action new-tab]
+Name=Open New Window
+Exec=borgor-browser

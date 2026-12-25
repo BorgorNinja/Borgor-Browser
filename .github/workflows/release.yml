@@ -1,0 +1,117 @@
+name: Build & Package Multi-Distro Linux
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag to publish (e.g. v0.2.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 (deb / rpm / AppImage / Arch / tar.gz)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Install system runtime and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl xz-utils file rpm zstd dpkg desktop-file-utils xvfb \
+            libgtk-3-0 libdbus-glib-1-2 libasound2 libx11-xcb1 \
+            libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 \
+            libxtst6 libxkbcommon0 libgl1 libegl1 libnss3 pkg-config
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/gecko-cache
+          key: borgor-linux-x64-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'build.rs') }}
+          restore-keys: |
+            borgor-linux-x64-${{ runner.os }}-
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit and live Gecko integration tests
+        run: xvfb-run -a -s "-screen 0 1280x1024x24 -ac +extension GLX +render -noreset" cargo test -- --nocapture
+
+      - name: Build release binary with bundled Mozilla Gecko
+        run: cargo build --release --bin borgor-browser
+
+      - name: Install appimagetool
+        run: |
+          curl -fsSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+
+      - name: Resolve package version
+        id: meta
+        run: |
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          if [[ -n "${{ inputs.release_tag }}" ]]; then
+            RAW_VER="${{ inputs.release_tag }}"
+            TAG_NAME="v${RAW_VER#v}"
+          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG_NAME="${{ github.ref_name }}"
+          else
+            TAG_NAME="v${CARGO_VER}"
+          fi
+          echo "version=${TAG_NAME#v}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Build distro packages
+        run: |
+          chmod +x scripts/install.sh scripts/package_linux.sh
+          ./scripts/package_linux.sh target/release/borgor-browser "${{ steps.meta.outputs.version }}" dist
+
+      - name: Verify generated installers
+        run: |
+          file target/release/borgor-browser
+          ldd target/release/borgor-browser
+          dpkg-deb --info dist/borgor-browser_*.deb
+          dpkg-deb --contents dist/borgor-browser_*.deb
+          rpm -qip dist/borgor-browser-*.rpm
+          rpm -qlp dist/borgor-browser-*.rpm
+          test -x dist/Borgor_Browser-*.AppImage
+          test -f dist/borgor-browser-*.pkg.tar.zst
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: borgor-browser-linux-x86_64-${{ steps.meta.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Borgor Browser ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: dist/*

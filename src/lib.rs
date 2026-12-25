@@ -1,10 +1,12 @@
 pub mod app;
 pub mod bookmarks;
+#[cfg(feature = "bundled-gecko")]
+pub mod bundled_gecko;
 pub mod config;
 pub mod gecko;
+pub mod gecko_ipc;
 pub mod history;
 pub mod icons;
-pub mod marionette;
 pub mod settings;
 pub mod start_page;
 pub mod url_util;

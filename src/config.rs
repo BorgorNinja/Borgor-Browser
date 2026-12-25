@@ -139,6 +139,7 @@ fn is_executable_file(path: &Path) -> bool {
     meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
 }
 
+#[cfg_attr(feature = "bundled-gecko", allow(dead_code))]
 fn is_broken_ubuntu_snap_stub(path: &Path) -> bool {
     let Ok(bytes) = fs::read(path) else {
         return false;
@@ -156,30 +157,12 @@ fn is_broken_ubuntu_snap_stub(path: &Path) -> bool {
     !(snap_cmd_ok && snap_bin.exists())
 }
 
-fn scan_playwright_firefox_dirs(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut matches: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("firefox-") {
-                return None;
-            }
-            let bin = entry.path().join("firefox").join("firefox");
-            if is_executable_file(&bin) {
-                Some((name, bin))
-            } else {
-                None
-            }
-        })
-        .collect();
-    matches.sort_by(|a, b| b.0.cmp(&a.0));
-    matches.into_iter().map(|(_, p)| p).collect()
-}
-
-/// Discovers a usable Firefox/Gecko binary on the machine.
+/// Discovers or extracts the Firefox/Gecko runtime binary.
+///
+/// With the `bundled-gecko` feature enabled (default), Borgor Browser always
+/// unpacks and launches its embedded official Mozilla Firefox archive rather
+/// than probing pre-installed system or Playwright binaries unless explicitly
+/// overridden via `--firefox` or `BORGOR_GECKO_BIN`.
 pub fn find_gecko_binary(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         if is_executable_file(path) {
@@ -200,58 +183,41 @@ pub fn find_gecko_binary(explicit: Option<&Path>) -> Result<PathBuf, String> {
         }
     }
 
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            for bin_name in ["firefox-esr", "firefox"] {
-                let candidate = dir.join(bin_name);
-                if is_executable_file(&candidate) && !is_broken_ubuntu_snap_stub(&candidate) {
-                    return Ok(candidate);
+    #[cfg(feature = "bundled-gecko")]
+    {
+        crate::bundled_gecko::ensure_runtime()
+    }
+
+    #[cfg(not(feature = "bundled-gecko"))]
+    {
+        if let Some(path_env) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                for bin_name in ["firefox-esr", "firefox"] {
+                    let candidate = dir.join(bin_name);
+                    if is_executable_file(&candidate) && !is_broken_ubuntu_snap_stub(&candidate) {
+                        return Ok(candidate);
+                    }
                 }
             }
         }
-    }
 
-    for well_known in [
-        "/opt/firefox/firefox",
-        "/usr/local/firefox/firefox",
-        "/usr/lib/firefox-esr/firefox-esr",
-        "/usr/lib/firefox/firefox",
-    ] {
-        let path = Path::new(well_known);
-        if is_executable_file(path) {
-            return Ok(path.to_path_buf());
-        }
-    }
-
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let home_path = PathBuf::from(&home);
-        let local_install = home_path
-            .join(".local")
-            .join("share")
-            .join("borgor-browser")
-            .join("firefox")
-            .join("firefox");
-        if is_executable_file(&local_install) {
-            return Ok(local_install);
+        for well_known in [
+            "/opt/firefox/firefox",
+            "/usr/local/firefox/firefox",
+            "/usr/lib/firefox-esr/firefox-esr",
+            "/usr/lib/firefox/firefox",
+        ] {
+            let path = Path::new(well_known);
+            if is_executable_file(path) {
+                return Ok(path.to_path_buf());
+            }
         }
 
-        let user_pw = home_path.join(".cache").join("ms-playwright");
-        if let Some(found) = scan_playwright_firefox_dirs(&user_pw).into_iter().next() {
-            return Ok(found);
-        }
+        Err(
+            "Could not locate a Firefox/Gecko runtime binary. Build with default `bundled-gecko` feature or set BORGOR_GECKO_BIN."
+                .to_string(),
+        )
     }
-
-    if let Some(found) = scan_playwright_firefox_dirs(Path::new("/opt/ms-playwright"))
-        .into_iter()
-        .next()
-    {
-        return Ok(found);
-    }
-
-    Err(
-        "Could not locate a Firefox/Gecko runtime binary. Install Firefox (or run ./scripts/install_gecko_linux.sh) or set BORGOR_GECKO_BIN."
-            .to_string(),
-    )
 }
 
 #[cfg(test)]

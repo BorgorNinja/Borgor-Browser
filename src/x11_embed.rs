@@ -1,8 +1,9 @@
 use raw_window_handle::RawWindowHandle;
 use x11rb::connection::Connection;
+use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ConfigureWindowAux, ConnectionExt, InputFocus, MapState, PropMode, StackMode,
-    Window,
+    Atom, AtomEnum, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, InputFocus,
+    MapState, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -28,6 +29,9 @@ pub struct X11Embedder {
     root: Window,
     parent_win: Window,
     gecko_win: Option<Window>,
+    shield_win: Window,
+    shield_mapped: bool,
+    shield_rect: Option<PixelRect>,
     last_rect: Option<PixelRect>,
     atom_net_wm_pid: Atom,
     atom_motif_wm_hints: Atom,
@@ -53,11 +57,34 @@ impl X11Embedder {
             .map_err(|e| e.to_string())?
             .atom;
 
+        let shield_win = conn.generate_id().map_err(|e| e.to_string())?;
+        let shield_aux = CreateWindowAux::new()
+            .event_mask(EventMask::BUTTON_PRESS)
+            .override_redirect(1);
+        conn.create_window(
+            0,
+            shield_win,
+            parent_win,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            x11rb::COPY_FROM_PARENT,
+            &shield_aux,
+        )
+        .map_err(|e| format!("failed creating X11 input shield window: {e}"))?;
+        let _ = conn.flush();
+
         Ok(Self {
             conn,
             root,
             parent_win,
             gecko_win: None,
+            shield_win,
+            shield_mapped: false,
+            shield_rect: None,
             last_rect: None,
             atom_net_wm_pid,
             atom_motif_wm_hints,
@@ -160,6 +187,51 @@ impl X11Embedder {
         }
     }
 
+    pub fn set_input_shield(&mut self, active: bool, rect: PixelRect) {
+        if active && self.gecko_win.is_some() {
+            if !self.shield_mapped || self.shield_rect != Some(rect) {
+                let aux = ConfigureWindowAux::new()
+                    .x(rect.x)
+                    .y(rect.y)
+                    .width(rect.width.max(1))
+                    .height(rect.height.max(1))
+                    .stack_mode(StackMode::ABOVE);
+                let _ = self.conn.configure_window(self.shield_win, &aux);
+                self.shield_rect = Some(rect);
+            }
+            if !self.shield_mapped {
+                let _ = self.conn.map_window(self.shield_win);
+                self.shield_mapped = true;
+                self.focus_parent();
+            } else {
+                let _ = self.conn.flush();
+            }
+        } else if self.shield_mapped {
+            let _ = self.conn.unmap_window(self.shield_win);
+            self.shield_mapped = false;
+            self.focus_gecko();
+        }
+    }
+
+    pub fn poll_shield_click(&mut self) -> bool {
+        let mut clicked = false;
+        while let Ok(Some(ev)) = self.conn.poll_for_event() {
+            if let Event::ButtonPress(bp) = ev
+                && bp.event == self.shield_win
+            {
+                clicked = true;
+            }
+        }
+        if clicked {
+            if self.shield_mapped {
+                let _ = self.conn.unmap_window(self.shield_win);
+                self.shield_mapped = false;
+            }
+            self.focus_gecko();
+        }
+        clicked
+    }
+
     fn strip_wm_decorations(&self, win: Window) -> Result<(), String> {
         // Motif WM hints: flags=2 (MWM_HINTS_DECORATIONS), functions=0, decorations=0, input_mode=0, status=0
         let hints: [u32; 5] = [2, 0, 0, 0, 0];
@@ -242,9 +314,10 @@ impl X11Embedder {
 
 impl Drop for X11Embedder {
     fn drop(&mut self) {
+        let _ = self.conn.destroy_window(self.shield_win);
         if let Some(win) = self.gecko_win.take() {
             let _ = self.conn.unmap_window(win);
-            let _ = self.conn.flush();
         }
+        let _ = self.conn.flush();
     }
 }
