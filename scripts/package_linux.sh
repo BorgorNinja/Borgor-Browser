@@ -67,10 +67,10 @@ Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
 Maintainer: BorgorNinja <borgorninja@users.noreply.github.com>
 Homepage: https://github.com/BorgorNinja/Borgor-Browser
-Depends: libc6, libgtk-3-0t64 | libgtk-3-0, libdbus-glib-1-2, libasound2t64 | libasound2, libx11-6, libx11-xcb1, libxcomposite1, libxdamage1, libxext6, libxfixes3, libxrandr2, libxtst6, libxkbcommon0, libgl1, libegl1, libnss3, ca-certificates
-Description: Modern Rust desktop browser powered by bundled Mozilla Gecko
- Borgor Browser is a Rust (egui/eframe + X11) browser frontend with a bundled
- official Mozilla Firefox Gecko engine built directly into the executable.
+Depends: libc6, libgl1, libegl1, libx11-6, libx11-xcb1, libxkbcommon0, libwayland-client0, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, ca-certificates
+Description: Modern Rust desktop browser powered by a modular Rust web engine
+ Borgor Browser is a native Rust desktop browser powered by BorgorEngine
+ (html5ever, Stylo, Taffy, Parley, WebRender, SpiderMonkey, and GStreamer).
 EOF
 
   chmod 0755 "${DEB_ROOT}/DEBIAN"
@@ -94,30 +94,24 @@ if command -v rpmbuild >/dev/null 2>&1; then
 Name:           borgor-browser
 Version:        ${VERSION}
 Release:        1
-Summary:        Modern Rust desktop browser powered by bundled Mozilla Gecko
+Summary:        Modern Rust desktop browser powered by a modular Rust web engine
 License:        MIT
 URL:            https://github.com/BorgorNinja/Borgor-Browser
 AutoReqProv:    no
-Requires:       libgtk-3.so.0()(64bit)
-Requires:       libgdk-3.so.0()(64bit)
-Requires:       libdbus-1.so.3()(64bit)
-Requires:       libdbus-glib-1.so.2()(64bit)
-Requires:       libasound.so.2()(64bit)
 Requires:       libX11.so.6()(64bit)
 Requires:       libX11-xcb.so.1()(64bit)
-Requires:       libXcomposite.so.1()(64bit)
-Requires:       libXdamage.so.1()(64bit)
-Requires:       libXext.so.6()(64bit)
-Requires:       libXfixes.so.3()(64bit)
-Requires:       libXrandr.so.2()(64bit)
-Requires:       libXtst.so.6()(64bit)
 Requires:       libxkbcommon.so.0()(64bit)
 Requires:       libGL.so.1()(64bit)
-Requires:       libnss3.so()(64bit)
+Requires:       libgstreamer-1.0.so.0()(64bit)
+Requires:       libgstapp-1.0.so.0()(64bit)
+Requires:       libgstvideo-1.0.so.0()(64bit)
+Requires:       gstreamer1-plugins-base
+Requires:       gstreamer1-plugins-good
+Requires:       ca-certificates
 
 %description
-Borgor Browser is a native Rust desktop frontend paired with an official
-Mozilla Firefox Gecko engine bundled inside the executable.
+Borgor Browser is a native Rust desktop browser powered by BorgorEngine
+(html5ever, Stylo, Taffy, Parley, WebRender, SpiderMonkey, and GStreamer).
 
 %install
 mkdir -p %{buildroot}%{_bindir}
@@ -160,7 +154,7 @@ if command -v zstd >/dev/null 2>&1; then
 pkgname = borgor-browser-bin
 pkgbase = borgor-browser-bin
 pkgver = ${VERSION}-1
-pkgdesc = Native Rust desktop browser powered by bundled Mozilla Gecko
+pkgdesc = Native Rust desktop browser powered by a modular Rust web engine
 url = https://github.com/BorgorNinja/Borgor-Browser
 builddate = ${BUILD_EPOCH}
 packager = BorgorNinja CI <borgorninja@users.noreply.github.com>
@@ -169,20 +163,17 @@ arch = x86_64
 license = MIT
 provides = borgor-browser
 conflict = borgor-browser
-depend = gtk3
-depend = dbus-glib
-depend = alsa-lib
+depend = libglvnd
 depend = libx11
 depend = libxcb
-depend = libxcomposite
-depend = libxdamage
-depend = libxext
-depend = libxfixes
-depend = libxrandr
-depend = libxtst
 depend = libxkbcommon
-depend = libglvnd
-depend = nss
+depend = wayland
+depend = gstreamer
+depend = gst-plugins-base
+depend = gst-plugins-good
+depend = gst-plugins-bad
+depend = gst-plugins-ugly
+depend = gst-libav
 depend = ca-certificates
 EOF
 

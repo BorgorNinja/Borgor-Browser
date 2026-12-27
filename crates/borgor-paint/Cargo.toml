@@ -1,0 +1,16 @@
+[package]
+name = "borgor-paint"
+version = "0.3.0-dev"
+edition = "2024"
+
+[dependencies]
+borgor-dom = { path = "../borgor-dom" }
+borgor-layout = { path = "../borgor-layout" }
+borgor-style = { path = "../borgor-style" }
+euclid = "0.22"
+gleam = "0.15"
+glow = "0.17"
+image = "0.25.10"
+resvg = "0.51.0"
+webrender = "0.70.1"
+webrender_api = "0.70.0"

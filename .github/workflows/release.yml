@@ -4,15 +4,17 @@ on:
   push:
     branches:
       - main
+      - feat/rust-browser-engine
     tags:
       - "v*"
   pull_request:
     branches:
       - main
+      - feat/rust-browser-engine
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional release tag to publish (e.g. v0.2.0)"
+        description: "Optional release tag to publish (e.g. v0.3.0)"
         required: false
         default: ""
 
@@ -22,7 +24,7 @@ permissions:
 jobs:
   linux-x86_64:
     name: Linux x86_64 (deb / rpm / AppImage / Arch / tar.gz)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,14 +34,17 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Install system runtime and packaging dependencies
+      - name: Install system build, GStreamer, and packaging dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             curl xz-utils file rpm zstd dpkg desktop-file-utils xvfb \
-            libgtk-3-0 libdbus-glib-1-2 libasound2 libx11-xcb1 \
-            libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 \
-            libxtst6 libxkbcommon0 libgl1 libegl1 libnss3 pkg-config
+            clang libclang-dev pkg-config \
+            libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libfreetype-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
 
       - name: Cache Cargo registry and build artifacts
         uses: actions/cache@v4
@@ -47,18 +52,17 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target/gecko-cache
-          key: borgor-linux-x64-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'build.rs') }}
+          key: borgor-rust-engine-x64-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml') }}
           restore-keys: |
-            borgor-linux-x64-${{ runner.os }}-
+            borgor-rust-engine-x64-${{ runner.os }}-
 
-      - name: Run Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Clippy lints across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run unit and live Gecko integration tests
-        run: xvfb-run -a -s "-screen 0 1280x1024x24 -ac +extension GLX +render -noreset" cargo test -- --nocapture
+      - name: Run workspace unit and integration tests
+        run: xvfb-run -a -s "-screen 0 1280x1024x24 -ac +extension GLX +render -noreset" cargo test --workspace -- --nocapture
 
-      - name: Build release binary with bundled Mozilla Gecko
+      - name: Build release binary with modular Rust web engine
         run: cargo build --release --bin borgor-browser
 
       - name: Install appimagetool

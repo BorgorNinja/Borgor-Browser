@@ -1,0 +1,9 @@
+[package]
+name = "borgor-js"
+version = "0.3.0-dev"
+edition = "2024"
+
+[dependencies]
+borgor-dom = { path = "../borgor-dom" }
+mozjs = "0.29.2"
+url = "2.5"

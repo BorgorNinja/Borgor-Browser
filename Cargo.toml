@@ -1,34 +1,52 @@
-[package]
-name = "borgor-browser"
-version = "0.2.1"
+[workspace]
+members = [
+    "crates/borgor-net",
+    "crates/borgor-dom",
+    "crates/borgor-style",
+    "crates/borgor-layout",
+    "crates/borgor-paint",
+    "crates/borgor-js",
+    "crates/borgor-media",
+    "crates/borgor-engine",
+    ".",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.3.0-dev"
 edition = "2024"
 license = "MIT"
-description = "Borgor Browser — native Rust desktop frontend backed by bundled Mozilla Gecko"
-build = "build.rs"
+authors = ["BorgorNinja"]
 
-[features]
-default = ["bundled-gecko"]
-bundled-gecko = ["dep:liblzma", "dep:tar"]
+[package]
+name = "borgor-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Borgor Browser — native Rust desktop browser powered by a modular Rust web engine"
 
 [dependencies]
+borgor-engine = { path = "crates/borgor-engine" }
+borgor-net = { path = "crates/borgor-net" }
+borgor-paint = { path = "crates/borgor-paint" }
+borgor-media = { path = "crates/borgor-media" }
 eframe = { version = "0.38.1", default-features = false, features = [
     "glow",
     "x11",
+    "wayland",
     "default_fonts",
     "system_fonts",
     "clipboard",
 ] }
 egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
-liblzma = { version = "0.4.9", optional = true, default-features = false, features = ["static"] }
-raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tar = { version = "0.4.47", optional = true }
-tempfile = "3"
 thiserror = "2"
-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 url = "2"
-x11rb = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.dev]
 opt-level = 1

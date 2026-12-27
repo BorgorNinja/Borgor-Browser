@@ -17,16 +17,9 @@ fn main() {
         }
     };
 
-    if options.embed_x11 {
-        // Force winit/eframe onto X11 (or XWayland on Wayland desktops) so X11 reparenting works.
-        unsafe {
-            std::env::set_var("WINIT_UNIX_BACKEND", "x11");
-        }
-    }
-
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Borgor Browser (Gecko)")
+            .with_title("Borgor Browser")
             .with_inner_size([1240.0, 820.0])
             .with_min_inner_size([640.0, 420.0]),
         ..Default::default()

@@ -1,7 +1,4 @@
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
 use crate::bookmarks::default_bookmarks_path;
 use crate::settings::{
@@ -13,13 +10,10 @@ use crate::url_util::normalize_with_engine;
 pub struct LaunchOptions {
     pub initial_url: Option<String>,
     pub dark_mode_override: Option<bool>,
-    pub embed_x11: bool,
-    pub x11_parent_window: Option<u32>,
-    pub x11_initial_rect: Option<[i32; 4]>,
     pub software_render_override: Option<bool>,
     pub ephemeral_profile: bool,
-    pub firefox_bin: Option<PathBuf>,
-    pub profile_dir: Option<PathBuf>,
+    pub headless_check: bool,
+    pub data_dir: Option<PathBuf>,
     pub bookmarks_file: PathBuf,
     pub settings_file: PathBuf,
     pub history_file: PathBuf,
@@ -30,13 +24,10 @@ impl Default for LaunchOptions {
         Self {
             initial_url: None,
             dark_mode_override: None,
-            embed_x11: true,
-            x11_parent_window: None,
-            x11_initial_rect: None,
             software_render_override: None,
             ephemeral_profile: false,
-            firefox_bin: None,
-            profile_dir: Some(default_profile_dir()),
+            headless_check: false,
+            data_dir: Some(default_profile_dir()),
             bookmarks_file: default_bookmarks_path(),
             settings_file: default_settings_path(),
             history_file: default_history_path(),
@@ -65,24 +56,20 @@ where
             "-h" | "--help" => return Ok(None),
             "--dark" => opts.dark_mode_override = Some(true),
             "--light" => opts.dark_mode_override = Some(false),
-            "--no-embed" => opts.embed_x11 = false,
             "--software-render" => opts.software_render_override = Some(true),
+            "--headless-check" => opts.headless_check = true,
             "--ephemeral" => {
                 opts.ephemeral_profile = true;
-                opts.profile_dir = None;
+                opts.data_dir = None;
             }
             "--url" => {
                 let value = iter.next().ok_or("--url requires a value")?;
                 raw_initial_url = Some(value);
             }
-            "--firefox" => {
-                let value = iter.next().ok_or("--firefox requires a path")?;
-                opts.firefox_bin = Some(PathBuf::from(value));
-            }
-            "--profile-dir" => {
-                let value = iter.next().ok_or("--profile-dir requires a path")?;
+            "--profile-dir" | "--data-dir" => {
+                let value = iter.next().ok_or("--data-dir requires a path")?;
                 opts.ephemeral_profile = false;
-                opts.profile_dir = Some(PathBuf::from(value));
+                opts.data_dir = Some(PathBuf::from(value));
             }
             "--bookmarks" => {
                 let value = iter.next().ok_or("--bookmarks requires a path")?;
@@ -115,7 +102,7 @@ where
 
 pub fn print_usage() {
     println!(
-        "Borgor Browser (Rust + Gecko Edition)\n\
+        "Borgor Browser (Modular Rust Web Engine)\n\
          \n\
          USAGE:\n\
            borgor-browser [OPTIONS] [URL]\n\
@@ -124,148 +111,37 @@ pub fn print_usage() {
            --url <URL>          Initial URL or search query (defaults to Borgor Start Page)\n\
            --dark               Start in dark mode\n\
            --light              Start in light mode\n\
-           --no-embed           Run Gecko in a separate window instead of embedding via X11\n\
-           --software-render    Force Gecko software WebRender (useful on headless Xvfb/VMs)\n\
-           --ephemeral          Use a temporary Gecko profile instead of persistent profile\n\
-           --firefox <PATH>     Explicit path to Firefox/Gecko binary\n\
-           --profile-dir <PATH> Persistent Gecko profile directory\n\
+           --software-render    Force CPU software renderer instead of WebRender GPU\n\
+           --ephemeral          Use temporary session storage\n\
+           --data-dir <PATH>    Custom session/start-page directory\n\
            --bookmarks <PATH>   Bookmarks JSON file path\n\
            --settings <PATH>    Settings JSON file path\n\
            --history <PATH>     History JSON file path\n\
+           --headless-check     Verify engine boot & quit cleanly\n\
            -h, --help           Print help\n"
     );
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg_attr(feature = "bundled-gecko", allow(dead_code))]
-fn is_broken_ubuntu_snap_stub(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else {
-        return false;
-    };
-    if bytes.starts_with(b"\x7fELF") {
-        return false;
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let calls_snap = text.contains("snap install firefox") || text.contains("/snap/bin/firefox");
-    if !calls_snap {
-        return false;
-    }
-    let snap_bin = Path::new("/snap/bin/firefox");
-    let snap_cmd_ok = Command::new("snap").arg("--version").output().is_ok();
-    !(snap_cmd_ok && snap_bin.exists())
-}
-
-/// Discovers or extracts the Firefox/Gecko runtime binary.
-///
-/// With the `bundled-gecko` feature enabled (default), Borgor Browser always
-/// unpacks and launches its embedded official Mozilla Firefox archive rather
-/// than probing pre-installed system or Playwright binaries unless explicitly
-/// overridden via `--firefox` or `BORGOR_GECKO_BIN`.
-pub fn find_gecko_binary(explicit: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = explicit {
-        if is_executable_file(path) {
-            return Ok(path.to_path_buf());
-        }
-        return Err(format!(
-            "Configured Gecko/Firefox binary does not exist or is not executable: {}",
-            path.display()
-        ));
-    }
-
-    for env_key in ["BORGOR_GECKO_BIN", "BORGOR_FIREFOX_BIN"] {
-        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-            let path = PathBuf::from(val);
-            if is_executable_file(&path) {
-                return Ok(path);
-            }
-        }
-    }
-
-    #[cfg(feature = "bundled-gecko")]
-    {
-        crate::bundled_gecko::ensure_runtime()
-    }
-
-    #[cfg(not(feature = "bundled-gecko"))]
-    {
-        if let Some(path_env) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_env) {
-                for bin_name in ["firefox-esr", "firefox"] {
-                    let candidate = dir.join(bin_name);
-                    if is_executable_file(&candidate) && !is_broken_ubuntu_snap_stub(&candidate) {
-                        return Ok(candidate);
-                    }
-                }
-            }
-        }
-
-        for well_known in [
-            "/opt/firefox/firefox",
-            "/usr/local/firefox/firefox",
-            "/usr/lib/firefox-esr/firefox-esr",
-            "/usr/lib/firefox/firefox",
-        ] {
-            let path = Path::new(well_known);
-            if is_executable_file(path) {
-                return Ok(path.to_path_buf());
-            }
-        }
-
-        Err(
-            "Could not locate a Firefox/Gecko runtime binary. Build with default `bundled-gecko` feature or set BORGOR_GECKO_BIN."
-                .to_string(),
-        )
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
     #[test]
     fn parses_cli_flags_and_positional_url() {
-        let opts = parse_cli_args(["borgor-browser", "--dark", "--no-embed", "example.com"])
+        let opts = parse_cli_args(["borgor-browser", "--dark", "--software-render", "example.com"])
             .unwrap()
             .unwrap();
         assert_eq!(opts.dark_mode_override, Some(true));
-        assert!(!opts.embed_x11);
+        assert_eq!(opts.software_render_override, Some(true));
         assert_eq!(opts.initial_url.as_deref(), Some("https://example.com"));
     }
 
     #[test]
-    fn ephemeral_clears_persistent_profile() {
+    fn ephemeral_clears_persistent_data_dir() {
         let opts = parse_cli_args(["borgor-browser", "--ephemeral"])
             .unwrap()
             .unwrap();
         assert!(opts.ephemeral_profile);
-        assert!(opts.profile_dir.is_none());
-    }
-
-    #[test]
-    fn detects_broken_snap_stub() {
-        let dir = TempDir::new().unwrap();
-        let stub = dir.path().join("firefox");
-        fs::write(&stub, "#!/bin/sh\necho snap install firefox\n").unwrap();
-        let mut perms = fs::metadata(&stub).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&stub, perms).unwrap();
-        if Command::new("snap").arg("--version").output().is_err() {
-            assert!(is_broken_ubuntu_snap_stub(&stub));
-        }
-    }
-
-    #[test]
-    fn default_launch_options_leaves_x11_preembed_unset() {
-        let opts = LaunchOptions::default();
-        assert!(opts.embed_x11);
-        assert!(opts.x11_parent_window.is_none());
-        assert!(opts.x11_initial_rect.is_none());
+        assert!(opts.data_dir.is_none());
     }
 }

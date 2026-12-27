@@ -1,0 +1,16 @@
+[package]
+name = "borgor-layout"
+version = "0.3.0-dev"
+edition = "2024"
+
+[dependencies]
+app_units = "0.7.8"
+borgor-dom = { path = "../borgor-dom" }
+borgor-style = { path = "../borgor-style" }
+fontique = { version = "0.11.1", features = ["fontconfig-dlopen"] }
+parley = "0.11.0"
+stylo = "0.26.0"
+stylo_atoms = "0.26.0"
+stylo_taffy = { version = "0.3.0-beta.8", features = ["floats"] }
+taffy = "0.17.0"
+url = "2.5"

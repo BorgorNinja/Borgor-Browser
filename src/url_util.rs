@@ -11,7 +11,7 @@ const ALLOWED_DIRECT_SCHEMES: &[&str] = &[
     "about:",
     "data:",
     "view-source:",
-    "moz-extension://",
+    "borgor://",
 ];
 
 /// Normalize user input from the address bar or CLI using DuckDuckGo by default.
