@@ -75,14 +75,102 @@ impl JsEngineOwner {
     }
 }
 
+struct JobQueueGuard(*mut mozjs::glue::RustJobQueue);
+
+impl Drop for JobQueueGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                mozjs::glue::DeleteJobQueue(self.0);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn jq_get_host_defined_data(
+    _cx: *mut mozjs::jsapi::JSContext,
+    incumbent_global: mozjs::jsapi::JS::MutableHandle<*mut mozjs::jsapi::JSObject>,
+    optional_host_defined_data: mozjs::jsapi::JS::MutableHandle<*mut mozjs::jsapi::JSObject>,
+) -> bool {
+    unsafe {
+        *incumbent_global.ptr = std::ptr::null_mut();
+        *optional_host_defined_data.ptr = std::ptr::null_mut();
+    }
+    true
+}
+
+unsafe extern "C" fn jq_get_host_defined_global(
+    _cx: *mut mozjs::jsapi::JSContext,
+    data: mozjs::jsapi::JS::MutableHandle<*mut mozjs::jsapi::JSObject>,
+) -> bool {
+    unsafe {
+        *data.ptr = std::ptr::null_mut();
+    }
+    true
+}
+
+unsafe extern "C" fn jq_run_jobs(cx: *mut mozjs::jsapi::JSContext) {
+    unsafe {
+        while mozjs::jsapi::JS::HasRegularMicroTasks(cx) {
+            let next = mozjs::jsapi::JS::DequeueNextRegularMicroTask(cx);
+            if next.is_null() {
+                break;
+            }
+            mozjs::rooted!(in(cx) let dequeue_job = next);
+            let job_ptr = mozjs::jsapi::JS::ToMaybeWrappedJSMicroTask(&*dequeue_job);
+            if job_ptr.is_null() {
+                continue;
+            }
+            if !mozjs::jsapi::JS::HasRegularMicroTasks(cx) {
+                mozjs::jsapi::JS::JobQueueIsEmpty(cx);
+            }
+            let global = mozjs::jsapi::JS::GetExecutionGlobalFromJSMicroTask(job_ptr);
+            if global.is_null() {
+                continue;
+            }
+            let old_realm = mozjs::jsapi::JS::EnterRealm(cx, global);
+            mozjs::rooted!(in(cx) let job = job_ptr);
+            if !mozjs::jsapi::JS::RunJSMicroTask(cx, job.handle().into())
+                && mozjs::jsapi::JS_IsExceptionPending(cx)
+            {
+                mozjs::jsapi::JS_ClearPendingException(cx);
+            }
+            mozjs::jsapi::JS::LeaveRealm(cx, old_realm);
+        }
+    }
+}
+
+unsafe extern "C" fn jq_trace_non_gcthing_microtask(
+    _trc: *mut mozjs::jsapi::JSTracer,
+    _value_ptr: *mut mozjs::jsapi::JS::Value,
+) {
+}
+
 pub struct JsRuntimeOwner {
     runtime: Rc<RefCell<Runtime>>,
+    _job_queue: JobQueueGuard,
 }
 
 impl JsRuntimeOwner {
     pub fn new(engine_handle: JSEngineHandle) -> Self {
+        let runtime = Runtime::new(engine_handle);
+        let traps = mozjs::glue::JobQueueTraps {
+            getHostDefinedData: Some(jq_get_host_defined_data),
+            getHostDefinedGlobal: Some(jq_get_host_defined_global),
+            runJobs: Some(jq_run_jobs),
+            traceNonGCThingMicroTask: Some(jq_trace_non_gcthing_microtask),
+        };
+        let job_queue = unsafe {
+            let queue = mozjs::glue::CreateJobQueue(&traps);
+            mozjs::rust::wrappers2::SetJobQueue(
+                runtime.cx_no_gc(),
+                queue.cast::<mozjs::jsapi::JS::JobQueue>(),
+            );
+            queue
+        };
         Self {
-            runtime: Rc::new(RefCell::new(Runtime::new(engine_handle))),
+            runtime: Rc::new(RefCell::new(runtime)),
+            _job_queue: JobQueueGuard(job_queue),
         }
     }
 }
@@ -398,12 +486,26 @@ impl JsSession {
     pub fn evaluate(&mut self, source: &str, filename: &str) -> Result<String, String> {
         let res = self.evaluate_raw(source, filename);
         if res.is_ok() {
+            {
+                let _guard = ActiveStateGuard::enter(self.shared.clone());
+                let mut rt_ref = self.runtime.borrow_mut();
+                unsafe {
+                    mozjs::rust::wrappers2::RunJobs(rt_ref.cx());
+                }
+            }
             let _ = self.evaluate_raw(
                 "if (globalThis.__borgor_drain_microtasks) globalThis.__borgor_drain_microtasks();",
                 "borgor://microtask.js",
             );
         }
         self.flush_observers();
+        {
+            let _guard = ActiveStateGuard::enter(self.shared.clone());
+            let mut rt_ref = self.runtime.borrow_mut();
+            unsafe {
+                mozjs::rust::wrappers2::RunJobs(rt_ref.cx());
+            }
+        }
         let _ = self.evaluate_raw(
             "if (globalThis.__borgor_drain_microtasks) globalThis.__borgor_drain_microtasks();",
             "borgor://microtask2.js",
@@ -497,41 +599,65 @@ impl JsSession {
         transformed.push_str(&js_quote(module_url));
         transformed.push_str(" };\n");
 
-        for line in source.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("import ")
-                && let Some((bindings, spec_part)) = rest.rsplit_once(" from ")
+        // Normalize minified single-line `import...from"...";` and `export...;` boundaries
+        let mut rest_src = source.replace("import.meta", "import_meta");
+        loop {
+            let trimmed = rest_src.trim_start();
+            if let Some(after_imp) = trimmed.strip_prefix("import")
+                && matches!(after_imp.chars().next(), Some(' ' | '{' | '*' | '"' | '\''))
+                && let Some(semi) = after_imp.find(';')
             {
-                let dep_spec = spec_part.trim().trim_end_matches(';').trim_matches(|c| c == '"' || c == '\'');
-                let resolved_dep = base
-                    .as_ref()
-                    .and_then(|b| b.join(dep_spec).ok())
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| dep_spec.to_string());
-                if !visited.contains(&resolved_dep)
-                    && let Some(dep_src) = resolver(&resolved_dep)
-                {
-                    let _ = self.evaluate_module_inner(&dep_src, &resolved_dep, resolver, visited);
+                let stmt = after_imp[..semi].trim();
+                let next_tail = after_imp[semi + 1..].to_string();
+                if let Some((bindings, spec_part)) = stmt.rsplit_once("from") {
+                    let dep_spec = spec_part.trim().trim_matches(|c| c == '"' || c == '\'');
+                    let resolved_dep = base
+                        .as_ref()
+                        .and_then(|b| b.join(dep_spec).ok())
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| dep_spec.to_string());
+                    if !visited.contains(&resolved_dep)
+                        && let Some(dep_src) = resolver(&resolved_dep)
+                    {
+                        let _ = self.evaluate_module_inner(&dep_src, &resolved_dep, resolver, visited);
+                    }
+                    let b = bindings.trim();
+                    let mod_expr = format!("(globalThis.__borgor_modules[{}] || {{}})", js_quote(&resolved_dep));
+                    if b.starts_with('{') && b.ends_with('}') {
+                        let fixed_b = b.replace(" as ", ": ");
+                        transformed.push_str(&format!("const {fixed_b} = {mod_expr};\n"));
+                    } else if let Some(ns) = b.strip_prefix("* as ").or_else(|| b.strip_prefix("*as ")) {
+                        transformed.push_str(&format!("const {} = {mod_expr};\n", ns.trim()));
+                    } else if !b.is_empty() {
+                        transformed.push_str(&format!("const {b} = {mod_expr}.default;\n"));
+                    }
+                } else {
+                    let dep_spec = stmt.trim_matches(|c| c == '"' || c == '\'');
+                    if !dep_spec.is_empty() {
+                        let resolved_dep = base
+                            .as_ref()
+                            .and_then(|b| b.join(dep_spec).ok())
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|| dep_spec.to_string());
+                        if !visited.contains(&resolved_dep)
+                            && let Some(dep_src) = resolver(&resolved_dep)
+                        {
+                            let _ = self.evaluate_module_inner(&dep_src, &resolved_dep, resolver, visited);
+                        }
+                    }
                 }
-                let b = bindings.trim();
-                let mod_expr = format!("(globalThis.__borgor_modules[{}] || {{}})", js_quote(&resolved_dep));
-                if b.starts_with('{') && b.ends_with('}') {
-                    transformed.push_str(&format!("const {b} = {mod_expr};\n"));
-                } else if let Some(ns) = b.strip_prefix("* as ") {
-                    transformed.push_str(&format!("const {} = {mod_expr};\n", ns.trim()));
-                } else if !b.is_empty() {
-                    transformed.push_str(&format!("const {b} = {mod_expr}.default;\n"));
-                }
+                rest_src = next_tail;
                 continue;
             }
+            break;
+        }
+
+        for line in rest_src.lines() {
+            let trimmed = line.trim();
             if let Some(after_exp) = trimmed.strip_prefix("export default ") {
                 transformed.push_str(&format!("__exports.default = {after_exp}\n"));
             } else if let Some(after_fn) = trimmed.strip_prefix("export function ") {
-                let name = after_fn
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .trim();
+                let name = after_fn.split('(').next().unwrap_or("").trim();
                 transformed.push_str(&format!("function {after_fn}\n__exports.{name} = {name};\n"));
             } else if let Some(after_c) = trimmed.strip_prefix("export const ") {
                 if let Some((lhs, rhs)) = after_c.split_once('=') {
@@ -1908,7 +2034,20 @@ mod tests {
         )
         .unwrap();
 
+        js.evaluate(
+            r#"
+            globalThis.__asyncAwaitVal = 0;
+            (async function() {
+                const x = await Promise.resolve(7);
+                globalThis.__asyncAwaitVal = x * 6;
+            })();
+            "#,
+            "async_test.js",
+        )
+        .unwrap();
+
         assert_eq!(js.evaluate("String(globalThis.__asyncDone)", "c1.js").unwrap(), "true");
+        assert_eq!(js.evaluate("String(globalThis.__asyncAwaitVal)", "c1b.js").unwrap(), "42");
         assert_eq!(js.evaluate("globalThis.__idbVal", "c2.js").unwrap(), "world");
         assert_eq!(js.evaluate("globalThis.__modOut", "c3.js").unwrap(), "Hi Borgor");
         assert!(

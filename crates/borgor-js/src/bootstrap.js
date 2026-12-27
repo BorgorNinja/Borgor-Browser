@@ -998,7 +998,35 @@
             }
         });
         this.style = new Proxy({}, {
+            get: function(_t, prop) {
+                if (prop === "setProperty") {
+                    return function(p, v) {
+                        var existing = __borgor_get_attr(self.__nodeId, "style") || "";
+                        var next = existing ? existing + "; " + p + ": " + v : p + ": " + v;
+                        __borgor_set_attr(self.__nodeId, "style", next);
+                    };
+                }
+                if (prop === "getPropertyValue") {
+                    return function(p) {
+                        var s = __borgor_get_attr(self.__nodeId, "style") || "";
+                        var re = new RegExp("(?:^|;)\\s*" + String(p) + "\\s*:\\s*([^;]+)", "i");
+                        var m = s.match(re);
+                        return m ? m[1].trim() : "";
+                    };
+                }
+                if (prop === "removeProperty") {
+                    return function() {};
+                }
+                if (prop === "cssText") {
+                    return __borgor_get_attr(self.__nodeId, "style") || "";
+                }
+                return "";
+            },
             set: function(_t, prop, val) {
+                if (prop === "cssText") {
+                    __borgor_set_attr(self.__nodeId, "style", String(val));
+                    return true;
+                }
                 var cssProp = String(prop).replace(/[A-Z]/g, function(m) { return "-" + m.toLowerCase(); });
                 var existing = __borgor_get_attr(self.__nodeId, "style") || "";
                 var next = existing ? existing + "; " + cssProp + ": " + val : cssProp + ": " + val;
@@ -1042,6 +1070,14 @@
         get: function() { return __borgor_get_text(this.__nodeId); },
         set: function(v) { __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
     });
+    Object.defineProperty(BorgorElement.prototype, "data", {
+        get: function() { return __borgor_get_text(this.__nodeId); },
+        set: function(v) { __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
+    });
+    Object.defineProperty(BorgorElement.prototype, "nodeValue", {
+        get: function() { return this.nodeType === 3 ? __borgor_get_text(this.__nodeId) : null; },
+        set: function(v) { if (this.nodeType === 3) __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
+    });
     Object.defineProperty(BorgorElement.prototype, "innerText", {
         get: function() { return __borgor_get_text(this.__nodeId); },
         set: function(v) { __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
@@ -1078,15 +1114,30 @@
     BorgorElement.prototype.removeAttribute = function(k) { __borgor_remove_attr(this.__nodeId, String(k)); };
     BorgorElement.prototype.hasAttribute = function(k) { return __borgor_get_attr(this.__nodeId, String(k)) !== null; };
     BorgorElement.prototype.appendChild = function(child) {
-        if (child && typeof child.__nodeId === "number") __borgor_append_child(this.__nodeId, child.__nodeId);
+        if (child && typeof child.__nodeId === "number") {
+            if (child.__isFragment) {
+                for (const c of child.childNodes) __borgor_append_child(this.__nodeId, c.__nodeId);
+            } else {
+                __borgor_append_child(this.__nodeId, child.__nodeId);
+            }
+        }
         return child;
     };
     BorgorElement.prototype.insertBefore = function(newNode, refNode) {
         if (newNode && typeof newNode.__nodeId === "number") {
             const refId = refNode && typeof refNode.__nodeId === "number" ? refNode.__nodeId : -1;
-            __borgor_insert_before(this.__nodeId, newNode.__nodeId, refId);
+            if (newNode.__isFragment) {
+                for (const c of newNode.childNodes) __borgor_insert_before(this.__nodeId, c.__nodeId, refId);
+            } else {
+                __borgor_insert_before(this.__nodeId, newNode.__nodeId, refId);
+            }
         }
         return newNode;
+    };
+    BorgorElement.prototype.replaceChild = function(newNode, oldNode) {
+        this.insertBefore(newNode, oldNode);
+        this.removeChild(oldNode);
+        return oldNode;
     };
     BorgorElement.prototype.cloneNode = function(deep) {
         return wrapNode(__borgor_clone_node(this.__nodeId, !!deep));
@@ -1096,6 +1147,8 @@
         return child;
     };
     BorgorElement.prototype.remove = function() { __borgor_remove_self(this.__nodeId); };
+    BorgorElement.prototype.focus = function() {};
+    BorgorElement.prototype.blur = function() {};
     BorgorElement.prototype.contains = function(other) {
         if (!other || typeof other.__nodeId !== "number") return false;
         const chain = (__borgor_ancestor_chain(other.__nodeId) || "").split(",").filter(Boolean).map(Number);
@@ -1216,6 +1269,53 @@
         this.dispatchEvent(new g.MouseEvent("click", { bubbles: true, cancelable: true }));
     };
 
+    g.Node = BorgorElement;
+    g.Element = BorgorElement;
+    g.HTMLElement = BorgorElement;
+    g.SVGElement = BorgorElement;
+    g.DocumentFragment = BorgorElement;
+    g.Text = BorgorElement;
+    g.Comment = BorgorElement;
+    g.CharacterData = BorgorElement;
+    g.EventTarget = BorgorElement;
+    g.Document = Object;
+
+    g.screen = g.screen || {
+        width: Math.round(g.innerWidth || 1280),
+        height: Math.round(g.innerHeight || 860),
+        availWidth: Math.round(g.innerWidth || 1280),
+        availHeight: Math.round(g.innerHeight || 860),
+        colorDepth: 24,
+        pixelDepth: 24
+    };
+    g.getComputedStyle = function(el) {
+        return el && el.style ? el.style : { getPropertyValue: function() { return ""; } };
+    };
+    g.CSS = g.CSS || { supports: function() { return false; } };
+    g.MessageChannel = g.MessageChannel || function() {
+        var p1 = { onmessage: null, postMessage: function(d) { g.queueMicrotask(function() { if (p2.onmessage) p2.onmessage({ data: d }); }); } };
+        var p2 = { onmessage: null, postMessage: function(d) { g.queueMicrotask(function() { if (p1.onmessage) p1.onmessage({ data: d }); }); } };
+        this.port1 = p1;
+        this.port2 = p2;
+    };
+    g.TextEncoder = g.TextEncoder || function() {
+        this.encode = function(s) {
+            var utf8 = unescape(encodeURIComponent(String(s || "")));
+            var out = new Uint8Array(utf8.length);
+            for (var i = 0; i < utf8.length; i++) out[i] = utf8.charCodeAt(i);
+            return out;
+        };
+    };
+    g.TextDecoder = g.TextDecoder || function() {
+        this.decode = function(arr) {
+            if (!arr) return "";
+            var bytes = arr instanceof Uint8Array ? arr : new Uint8Array(arr);
+            var s = "";
+            for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+            try { return decodeURIComponent(escape(s)); } catch (_e) { return s; }
+        };
+    };
+
     g.__borgor_elements = Object.create(null);
     function wrapNode(id) {
         if (id < 0) return null;
@@ -1230,12 +1330,21 @@
 
     g.document = {
         readyState: "interactive",
+        compatMode: "CSS1Compat",
+        visibilityState: "visible",
+        hidden: false,
+        cookie: "",
+        currentScript: null,
+        get ownerDocument() { return g.document; },
         get title() { return __borgor_get_title(); },
         set title(v) { __borgor_set_title(String(v)); },
         get URL() { return __borgor_get_url(); },
         get body() { return wrapNode(__borgor_query("body")); },
         get head() { return wrapNode(__borgor_query("head")); },
         get documentElement() { return wrapNode(__borgor_query("html")); },
+        get activeElement() { return wrapNode(__borgor_query("body")); },
+        get scripts() { return g.document.querySelectorAll("script"); },
+        hasFocus: function() { return true; },
         getElementById: function(id) { return wrapNode(__borgor_query("#" + id)); },
         querySelector: function(sel) { return wrapNode(__borgor_query(String(sel))); },
         querySelectorAll: function(sel) {
@@ -1248,7 +1357,21 @@
             return __borgor_query_all("." + String(cls)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); });
         },
         createElement: function(tag) { return wrapNode(__borgor_create_element(String(tag))); },
+        createElementNS: function(_ns, tag) { return wrapNode(__borgor_create_element(String(tag))); },
         createTextNode: function(txt) { return wrapNode(__borgor_create_text(String(txt))); },
+        createComment: function(_txt) {
+            const c = wrapNode(__borgor_create_text(""));
+            c.__isComment = true;
+            return c;
+        },
+        createDocumentFragment: function() {
+            const f = wrapNode(__borgor_create_element("borgor-fragment"));
+            f.__isFragment = true;
+            return f;
+        },
+        createEvent: function(kind) { return new g.Event(kind || "Event", { bubbles: true, cancelable: true }); },
+        adoptNode: function(n) { return n; },
+        importNode: function(n, deep) { return n && n.cloneNode ? n.cloneNode(deep) : n; },
         addEventListener: g.addEventListener,
         removeEventListener: g.removeEventListener,
         dispatchEvent: g.dispatchEvent

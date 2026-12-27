@@ -282,6 +282,8 @@ impl LayoutEngine {
             0.0,
             0.0,
             false,
+            false,
+            None,
             styled,
             &mut self.font_cx,
             &mut self.layout_cx,
@@ -504,6 +506,9 @@ fn build_taffy_element(
     }
 
     let el = doc.node(el_id).as_element()?;
+    if el.tag_name == "noscript" {
+        return None;
+    }
     let link_href = resolve_element_href(doc, el_id, inherited_href);
 
     if is_replaced_or_form(el.tag_name.as_str()) {
@@ -556,6 +561,9 @@ fn build_taffy_element(
         match &doc.node(child_id).kind {
             NodeKind::Text(raw_text) => {
                 let p_style = styled.get(effective_parent_style).unwrap_or(style_ref);
+                if p_style.visibility_hidden() {
+                    continue;
+                }
                 let processed = process_text_for_style(raw_text, p_style);
                 if processed.is_empty() {
                     continue;
@@ -579,6 +587,9 @@ fn build_taffy_element(
                 }
             }
             NodeKind::Element(cel) => {
+                if cel.tag_name == "noscript" {
+                    continue;
+                }
                 let Some(cstyle) = styled.get(child_id) else {
                     continue;
                 };
@@ -663,7 +674,7 @@ fn collect_effective_children(
 fn has_non_inline_descendant(doc: &Document, styled: &StyledDocument, node_id: NodeId) -> bool {
     for &cid in &doc.node(node_id).children {
         if let Some(cel) = doc.node(cid).as_element() {
-            if cel.tag_name == "br" {
+            if cel.tag_name == "br" || cel.tag_name == "noscript" {
                 continue;
             }
             if is_replaced_or_form(cel.tag_name.as_str()) {
@@ -692,10 +703,15 @@ fn collect_inline_element_spans(
     inherited_href: Option<&str>,
     buf: &mut InlineAccumulator,
 ) {
+    if let Some(el) = doc.node(el_id).as_element()
+        && el.tag_name == "noscript"
+    {
+        return;
+    }
     let Some(style_ref) = styled.get(el_id) else {
         return;
     };
-    if style_ref.is_display_none() {
+    if style_ref.is_display_none() || style_ref.visibility_hidden() {
         return;
     }
     let href = resolve_element_href(doc, el_id, inherited_href);
@@ -1192,6 +1208,14 @@ fn resolve_asset_url(doc: &Document, raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
+fn intersect_rect(a: LayoutRect, b: LayoutRect) -> LayoutRect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    LayoutRect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_layout_results(
     doc: &Document,
@@ -1200,6 +1224,8 @@ fn collect_layout_results(
     origin_x: f32,
     origin_y: f32,
     ancestor_fixed: bool,
+    ancestor_hidden: bool,
+    clip_rect: Option<LayoutRect>,
     styled: &StyledDocument,
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
@@ -1212,19 +1238,33 @@ fn collect_layout_results(
     let mut abs_x = origin_x + layout.location.x;
     let mut abs_y = origin_y + layout.location.y;
     let mut is_fixed = ancestor_fixed;
+    let mut is_hidden = ancestor_hidden;
+    let mut self_overflow_hidden = false;
 
     if let Some(LayoutNodeContext::Element { dom_id, .. }) = taffy.get_node_context(taffy_id)
         && let Some(nstyle) = styled.get(*dom_id)
     {
         is_fixed |= nstyle.is_fixed();
+        is_hidden |= nstyle.visibility_hidden();
+        self_overflow_hidden = nstyle.overflow_hidden();
         let (tx, ty) = nstyle.transform_translate(layout.size.width, layout.size.height);
         abs_x += tx;
         abs_y += ty;
     }
 
     let rect = LayoutRect::new(abs_x, abs_y, layout.size.width, layout.size.height);
+    let next_clip = if self_overflow_hidden {
+        Some(match clip_rect {
+            Some(prev) => intersect_rect(prev, rect),
+            None => rect,
+        })
+    } else {
+        clip_rect
+    };
 
-    if let Some(ctx) = taffy.get_node_context(taffy_id) {
+    if !is_hidden
+        && let Some(ctx) = taffy.get_node_context(taffy_id)
+    {
         match ctx {
             LayoutNodeContext::Element {
                 dom_id,
@@ -1251,7 +1291,8 @@ fn collect_layout_results(
                         LayoutBoxKind::Video { .. } => Some("video".to_string()),
                         _ => None,
                     };
-                    if link_href.is_some() || interactive_tag.is_some() {
+                    let clipped_empty = next_clip.is_some_and(|c| c.width <= 1.5 || c.height <= 1.5);
+                    if !clipped_empty && (link_href.is_some() || interactive_tag.is_some()) {
                         out.hit_regions.push(HitRegion {
                             rect,
                             node_id: *dom_id,
@@ -1282,13 +1323,14 @@ fn collect_layout_results(
                     });
 
                     // Emit shaped glyph runs for FormControl labels, inputs, placeholders, and selects
-                    if let LayoutBoxKind::FormControl {
-                        tag,
-                        input_type,
-                        value,
-                        placeholder,
-                        ..
-                    } = kind
+                    if !clipped_empty
+                        && let LayoutBoxKind::FormControl {
+                            tag,
+                            input_type,
+                            value,
+                            placeholder,
+                            ..
+                        } = kind
                     {
                         let is_check =
                             tag == "input" && (input_type == "checkbox" || input_type == "radio" || input_type == "hidden");
@@ -1320,7 +1362,7 @@ fn collect_layout_results(
                                     fg = RgbaColor::from_rgba(232, 236, 244, 255);
                                 }
                                 if is_placeholder {
-                                    fg.a = ((fg.a as f32) * 0.58).round() as u8;
+                                    fg.a = ((fg.a as f32) * 0.55) as u8;
                                 }
                                 let brush = TextBrush {
                                     color: fg,
@@ -1468,6 +1510,14 @@ fn collect_layout_results(
                                     line_h,
                                 );
 
+                                if let Some(clip) = next_clip {
+                                    let cx = run_rect.x + run_rect.width * 0.5;
+                                    let cy = run_rect.y + run_rect.height * 0.5;
+                                    if clip.width <= 1.5 || clip.height <= 1.5 || !clip.contains(cx, cy) {
+                                        continue;
+                                    }
+                                }
+
                                 if let Some(ref href) = link_href {
                                     out.hit_regions.push(HitRegion {
                                         rect: run_rect,
@@ -1508,6 +1558,8 @@ fn collect_layout_results(
                 abs_x,
                 abs_y,
                 is_fixed,
+                is_hidden,
+                next_clip,
                 styled,
                 font_cx,
                 layout_cx,

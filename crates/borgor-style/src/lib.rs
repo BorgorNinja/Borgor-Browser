@@ -149,8 +149,11 @@ center {
 "#;
 
 const USER_AGENT_LIGHT_THEME_CSS: &str = r#"
-html, body {
+html {
     background-color: #ffffff;
+    color: #1a1c22;
+}
+body {
     color: #1a1c22;
 }
 a:any-link { color: #0969da; }
@@ -167,8 +170,11 @@ pre, code {
 "#;
 
 const USER_AGENT_DARK_THEME_CSS: &str = r#"
-html, body {
+html {
     background-color: #14171f;
+    color: #e8ecf4;
+}
+body {
     color: #e8ecf4;
 }
 a:any-link { color: #6cb6ff; }

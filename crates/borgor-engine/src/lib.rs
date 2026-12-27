@@ -1336,7 +1336,7 @@ fn load_html_document_into_tab(
     let doc = Document::parse_html(&html, &resolved_url);
     let csp_scripts = parse_csp_script_src(csp_header.as_deref(), &doc);
     let (inline_css, link_css_urls) = doc.collect_stylesheets();
-    let css_list: Vec<String> = link_css_urls.into_iter().take(16).collect();
+    let css_list: Vec<String> = link_css_urls.into_iter().take(32).collect();
     let mut author_css = inline_css;
     for (_, res) in ctx.net.fetch_many(&css_list) {
         if let Ok(r) = res {
@@ -1348,7 +1348,7 @@ fn load_html_document_into_tab(
     let mut images = HashMap::new();
     let mut image_sizes = HashMap::new();
     let mut net_img_urls = Vec::new();
-    for img_url in doc.collect_image_urls().into_iter().take(40) {
+    for img_url in doc.collect_image_urls().into_iter().take(64) {
         if let Some(p) = img_url.strip_prefix("file://") {
             if let Ok(bytes) = fs::read(p)
                 && let Some(decoded) = decode_or_svg(&bytes)
@@ -1375,7 +1375,7 @@ fn load_html_document_into_tab(
         .iter()
         .filter_map(|s| s.src.clone())
         .filter(|u| csp_allows_script(csp_scripts.as_deref(), &resolved_url, Some(u)))
-        .take(24)
+        .take(64)
         .collect();
     let mut fetched_scripts: HashMap<String, String> = HashMap::new();
     for (u, res) in ctx.net.fetch_many(&script_urls) {

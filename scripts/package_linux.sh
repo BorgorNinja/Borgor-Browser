@@ -96,7 +96,7 @@ Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
 Maintainer: BorgorNinja <borgorninja@users.noreply.github.com>
 Homepage: https://github.com/BorgorNinja/Borgor-Browser
-Depends: libc6, libgl1, libegl1, libx11-6, libx11-xcb1, libxkbcommon0, libwayland-client0, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, ca-certificates
+Depends: libc6, libgl1, libegl1, libx11-6, libx11-xcb1, libxkbcommon0, libwayland-client0, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, fonts-dejavu-core, ca-certificates
 Description: Modern Rust desktop browser powered by a modular Rust web engine
  Borgor Browser is a native Rust desktop browser powered by BorgorEngine
  (html5ever, Stylo, Taffy, Parley, WebRender, SpiderMonkey, and GStreamer).
