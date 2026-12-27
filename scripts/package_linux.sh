@@ -9,6 +9,14 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_PATH="$(readlink -f "$1")"
 VERSION="${2#v}"
+RPM_VERSION="${VERSION%%-*}"
+if [[ "${VERSION}" == *-* ]]; then
+  RPM_RELEASE="0.${VERSION#*-}"
+  RPM_RELEASE="${RPM_RELEASE//-/.}"
+else
+  RPM_RELEASE="1"
+fi
+ARCH_PKGVER="${VERSION//-/.}"
 OUT_DIR="$(mkdir -p "$3" && readlink -f "$3")"
 
 if [[ ! -f "${BIN_PATH}" ]]; then
@@ -121,8 +129,8 @@ if command -v rpmbuild >/dev/null 2>&1; then
 %global _build_id_links none
 
 Name:           borgor-browser
-Version:        ${VERSION}
-Release:        1
+Version:        ${RPM_VERSION}
+Release:        ${RPM_RELEASE}
 Summary:        Modern Rust desktop browser powered by a modular Rust web engine
 License:        MIT
 URL:            https://github.com/BorgorNinja/Borgor-Browser
@@ -182,7 +190,7 @@ if command -v zstd >/dev/null 2>&1; then
   cat > "${ARCH_ROOT}/.PKGINFO" <<EOF
 pkgname = borgor-browser-bin
 pkgbase = borgor-browser-bin
-pkgver = ${VERSION}-1
+pkgver = ${ARCH_PKGVER}-1
 pkgdesc = Native Rust desktop browser powered by a modular Rust web engine
 url = https://github.com/BorgorNinja/Borgor-Browser
 builddate = ${BUILD_EPOCH}
@@ -210,7 +218,8 @@ EOF
 fi
 
 sed \
-  -e "s/^pkgver=.*/pkgver=${VERSION}/" \
+  -e "s/^pkgver=.*/pkgver=${ARCH_PKGVER}/" \
+  -e "s/borgor-browser-\${pkgver}-linux-x86_64/borgor-browser-${VERSION}-linux-x86_64/g" \
   -e "s/^sha256sums=.*/sha256sums=('${TAR_SHA256}')/" \
   "${PKGBUILD_TMPL}" > "${OUT_DIR}/PKGBUILD"
 
