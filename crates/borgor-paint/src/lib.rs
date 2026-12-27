@@ -33,7 +33,66 @@ use webrender::{RenderApi, Renderer, Transaction, WebRenderOptions};
 static SVG_FONT_RESOLVER: OnceLock<usvg::FontdbResolver> = OnceLock::new();
 
 fn svg_font_resolver() -> &'static usvg::FontdbResolver {
-    SVG_FONT_RESOLVER.get_or_init(usvg::FontdbResolver::system)
+    SVG_FONT_RESOLVER.get_or_init(|| {
+        usvg::FontdbResolver::new(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            let first_family = db
+                .faces()
+                .next()
+                .and_then(|face| face.families.first().map(|(name, _)| name.clone()));
+            let has_family = |db: &usvg::fontdb::Database, fam: usvg::fontdb::Family<'_>| -> bool {
+                db.query(&usvg::fontdb::Query {
+                    families: &[fam],
+                    ..Default::default()
+                })
+                .is_some()
+            };
+            let pick_existing =
+                |db: &usvg::fontdb::Database, candidates: &[&str]| -> Option<String> {
+                    candidates
+                        .iter()
+                        .find(|&&name| has_family(db, usvg::fontdb::Family::Name(name)))
+                        .map(|&name| name.to_string())
+                        .or_else(|| first_family.clone())
+                };
+            if !has_family(&db, usvg::fontdb::Family::Serif)
+                && let Some(fam) = pick_existing(
+                    &db,
+                    &[
+                        "DejaVu Serif",
+                        "Liberation Serif",
+                        "Noto Serif",
+                        "DejaVu Sans",
+                    ],
+                )
+            {
+                db.set_serif_family(fam);
+            }
+            if !has_family(&db, usvg::fontdb::Family::SansSerif)
+                && let Some(fam) = pick_existing(
+                    &db,
+                    &["DejaVu Sans", "Liberation Sans", "Noto Sans", "FreeSans"],
+                )
+            {
+                db.set_sans_serif_family(fam);
+            }
+            if !has_family(&db, usvg::fontdb::Family::Monospace)
+                && let Some(fam) = pick_existing(
+                    &db,
+                    &[
+                        "DejaVu Sans Mono",
+                        "Liberation Mono",
+                        "Noto Sans Mono",
+                        "FreeMono",
+                    ],
+                )
+            {
+                db.set_monospace_family(fam);
+            }
+            db
+        })
+    })
 }
 
 #[derive(Debug, Clone)]
