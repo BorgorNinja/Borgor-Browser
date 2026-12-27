@@ -17,6 +17,14 @@ fn main() {
         }
     };
 
+    if options.sandbox {
+        if let Err(err) = borgor_engine::sandbox::run_sandbox_worker_stdio() {
+            eprintln!("Sandbox worker error: {err}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Borgor Browser")

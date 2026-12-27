@@ -285,6 +285,18 @@ pub struct ResolvedShadow {
 }
 
 #[derive(Debug, Clone)]
+pub struct LinearGradientSpec {
+    pub angle_deg: f32,
+    pub stops: Vec<(f32, RgbaColor)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontFaceSpec {
+    pub family: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ResolvedNodeStyle {
     pub node_id: NodeId,
     pub computed: Arc<ComputedValues>,
@@ -497,6 +509,154 @@ impl ResolvedNodeStyle {
             })
             .collect()
     }
+
+    pub fn is_fixed(&self) -> bool {
+        use style::values::generics::box_::PositionProperty;
+        self.computed.clone_position() == PositionProperty::Fixed
+    }
+
+    pub fn is_sticky(&self) -> bool {
+        use style::values::generics::box_::PositionProperty;
+        self.computed.clone_position() == PositionProperty::Sticky
+    }
+
+    pub fn transform_translate(&self, ref_w: f32, ref_h: f32) -> (f32, f32) {
+        use style::values::generics::transform::GenericTransformOperation;
+        let mut tx = 0.0f32;
+        let mut ty = 0.0f32;
+        let basis_w = Length::new(ref_w.max(0.0));
+        let basis_h = Length::new(ref_h.max(0.0));
+        for op in self.computed.get_box().transform.0.iter() {
+            match op {
+                GenericTransformOperation::Translate(x, y) => {
+                    tx += x.percentage_relative_to(basis_w).px();
+                    ty += y.percentage_relative_to(basis_h).px();
+                }
+                GenericTransformOperation::TranslateX(x) => {
+                    tx += x.percentage_relative_to(basis_w).px();
+                }
+                GenericTransformOperation::TranslateY(y) => {
+                    ty += y.percentage_relative_to(basis_h).px();
+                }
+                GenericTransformOperation::Translate3D(x, y, _) => {
+                    tx += x.percentage_relative_to(basis_w).px();
+                    ty += y.percentage_relative_to(basis_h).px();
+                }
+                GenericTransformOperation::Matrix(m) => {
+                    tx += m.e;
+                    ty += m.f;
+                }
+                _ => {}
+            }
+        }
+        (tx, ty)
+    }
+
+    pub fn background_image_url(&self) -> Option<String> {
+        use style::values::generics::image::GenericImage;
+        for img in &self.computed.get_background().background_image.0 {
+            if let GenericImage::Url(u) = img {
+                let raw = u.to_css_string();
+                let inner = raw
+                    .trim()
+                    .strip_prefix("url(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+                    .filter(|s| !s.is_empty());
+                if inner.is_some() {
+                    return inner;
+                }
+            }
+        }
+        None
+    }
+
+    pub fn background_linear_gradient(&self) -> Option<LinearGradientSpec> {
+        use style::values::computed::image::LineDirection;
+        use style::values::generics::image::{GenericGradient, GenericGradientItem, GenericImage};
+        use style::values::specified::position::{
+            HorizontalPositionKeyword, VerticalPositionKeyword,
+        };
+        let current = self.computed.clone_color();
+        for img in &self.computed.get_background().background_image.0 {
+            if let GenericImage::Gradient(grad) = img
+                && let GenericGradient::Linear {
+                    direction, items, ..
+                } = &**grad
+            {
+                let angle_deg = match direction {
+                    LineDirection::Angle(a) => a.degrees(),
+                    LineDirection::Horizontal(HorizontalPositionKeyword::Right) => 90.0,
+                    LineDirection::Horizontal(HorizontalPositionKeyword::Left) => 270.0,
+                    LineDirection::Vertical(VerticalPositionKeyword::Top) => 0.0,
+                    LineDirection::Vertical(VerticalPositionKeyword::Bottom) => 180.0,
+                    LineDirection::Corner(h, v) => match (h, v) {
+                        (HorizontalPositionKeyword::Right, VerticalPositionKeyword::Top) => 45.0,
+                        (HorizontalPositionKeyword::Right, VerticalPositionKeyword::Bottom) => 135.0,
+                        (HorizontalPositionKeyword::Left, VerticalPositionKeyword::Bottom) => 225.0,
+                        (HorizontalPositionKeyword::Left, VerticalPositionKeyword::Top) => 315.0,
+                    },
+                };
+                let mut raw_stops: Vec<(Option<f32>, RgbaColor)> = Vec::new();
+                for item in items.iter() {
+                    match item {
+                        GenericGradientItem::SimpleColorStop(c) => {
+                            raw_stops.push((
+                                None,
+                                RgbaColor::from_stylo_srgb(&c.resolve_to_absolute(&current)),
+                            ));
+                        }
+                        GenericGradientItem::ComplexColorStop { color, position } => {
+                            let pos = position.percentage_relative_to(Length::new(1.0)).px();
+                            raw_stops.push((
+                                Some(pos.clamp(0.0, 1.0)),
+                                RgbaColor::from_stylo_srgb(
+                                    &color.resolve_to_absolute(&current),
+                                ),
+                            ));
+                        }
+                        GenericGradientItem::InterpolationHint(_) => {}
+                    }
+                }
+                if raw_stops.len() >= 2 {
+                    let last = raw_stops.len() - 1;
+                    if raw_stops[0].0.is_none() {
+                        raw_stops[0].0 = Some(0.0);
+                    }
+                    if raw_stops[last].0.is_none() {
+                        raw_stops[last].0 = Some(1.0);
+                    }
+                    let mut i = 0;
+                    while i < raw_stops.len() {
+                        if raw_stops[i].0.is_none() {
+                            let start_idx = i - 1;
+                            let mut end_idx = i + 1;
+                            while end_idx < raw_stops.len() && raw_stops[end_idx].0.is_none() {
+                                end_idx += 1;
+                            }
+                            let p0 = raw_stops[start_idx].0.unwrap_or(0.0);
+                            let p1 = raw_stops[end_idx].0.unwrap_or(1.0);
+                            let span = (end_idx - start_idx) as f32;
+                            for (offset, stop) in raw_stops[start_idx + 1..end_idx].iter_mut().enumerate() {
+                                let k = start_idx + 1 + offset;
+                                let t = (k - start_idx) as f32 / span;
+                                stop.0 = Some(p0 + (p1 - p0) * t);
+                            }
+                            i = end_idx;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let stops = raw_stops
+                        .into_iter()
+                        .map(|(p, c)| (p.unwrap_or(0.0).clamp(0.0, 1.0), c))
+                        .collect();
+                    return Some(LinearGradientSpec { angle_deg, stops });
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -504,6 +664,79 @@ pub struct StyledDocument {
     pub styles: Vec<Option<ResolvedNodeStyle>>,
     pub root_bg: RgbaColor,
     pub root_fg: RgbaColor,
+    pub font_faces: Vec<FontFaceSpec>,
+}
+
+fn collect_font_faces_from_rules(
+    rules: &[style::stylesheets::CssRule],
+    guard: &style::shared_lock::SharedRwLockReadGuard<'_>,
+    base_url: &Url,
+    out: &mut Vec<FontFaceSpec>,
+) {
+    use style::font_face::Source;
+    use style::stylesheets::CssRule;
+    for rule in rules {
+        match rule {
+            CssRule::FontFace(ff) => {
+                let rule_data = ff.read_with(guard);
+                let Some(ref fam) = rule_data.descriptors.font_family else {
+                    continue;
+                };
+                let family = fam.to_css_string().trim_matches(|c| c == '"' || c == '\'').to_string();
+                if family.is_empty() {
+                    continue;
+                }
+                if let Some(ref src_list) = rule_data.descriptors.src {
+                    for src in &src_list.0 {
+                        if let Source::Url(u) = src {
+                            let raw = u.url.to_css_string();
+                            let inner = raw
+                                .trim()
+                                .strip_prefix("url(")
+                                .and_then(|s| s.strip_suffix(')'))
+                                .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+                                .unwrap_or_default();
+                            if !inner.is_empty() {
+                                let resolved = base_url
+                                    .join(&inner)
+                                    .map(|x| x.to_string())
+                                    .unwrap_or(inner);
+                                out.push(FontFaceSpec {
+                                    family: family.clone(),
+                                    url: resolved,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            CssRule::Media(m) => {
+                collect_font_faces_from_rules(
+                    &m.rules.read_with(guard).0,
+                    guard,
+                    base_url,
+                    out,
+                );
+            }
+            CssRule::Supports(s) => {
+                collect_font_faces_from_rules(
+                    &s.rules.read_with(guard).0,
+                    guard,
+                    base_url,
+                    out,
+                );
+            }
+            CssRule::LayerBlock(l) => {
+                collect_font_faces_from_rules(
+                    &l.rules.read_with(guard).0,
+                    guard,
+                    base_url,
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 impl StyledDocument {
@@ -553,7 +786,7 @@ impl StyledDocument {
         let base_url = Url::parse(&doc.effective_base_url())
             .or_else(|_| Url::parse(&doc.base_url))
             .unwrap_or_else(|_| Url::parse("about:blank").unwrap());
-        let url_data = UrlExtraData(Arc::new(base_url));
+        let url_data = UrlExtraData(Arc::new(base_url.clone()));
         let empty_media = Arc::new(shared_lock.wrap(MediaList::empty()));
 
         let parse_sheet = |css: &str, origin: Origin| -> style::stylesheets::DocumentStyleSheet {
@@ -586,12 +819,19 @@ impl StyledDocument {
             author_sheets.push(parse_sheet(css, Origin::Author));
         }
 
+        let mut font_faces = Vec::new();
         {
             let guard = shared_lock.read();
             stylist.append_stylesheet(ua_sheet, &guard);
             stylist.append_stylesheet(theme_sheet, &guard);
-            for sheet in author_sheets {
-                stylist.append_stylesheet(sheet, &guard);
+            for sheet in &author_sheets {
+                collect_font_faces_from_rules(
+                    &sheet.0.contents.read_with(&guard).rules.read_with(&guard).0,
+                    &guard,
+                    &base_url,
+                    &mut font_faces,
+                );
+                stylist.append_stylesheet(sheet.clone(), &guard);
             }
             let guards = StylesheetGuards::same(&guard);
             stylist.flush(&guards);
@@ -725,6 +965,7 @@ impl StyledDocument {
             styles,
             root_bg,
             root_fg,
+            font_faces,
         }
     }
 }
@@ -1622,5 +1863,47 @@ mod tests {
             hero_style.taffy.margin.top,
             taffy::LengthPercentageAuto::length(16.0)
         );
+    }
+
+    #[test]
+    fn resolves_gradients_fixed_transforms_and_font_faces() {
+        let html = r#"<!doctype html>
+        <html>
+          <head>
+            <style>
+              @font-face {
+                font-family: "CustomBrand";
+                src: url("/fonts/brand.woff2");
+              }
+              .banner {
+                position: fixed;
+                background-image: linear-gradient(90deg, #ff0000 0%, #0000ff 100%);
+                transform: translate(12px, -8px);
+              }
+            </style>
+          </head>
+          <body>
+            <div id="b" class="banner">Fixed Header</div>
+          </body>
+        </html>"#;
+        let doc = Document::parse_html(html, "https://example.com/page");
+        let (inline_css, _) = doc.collect_stylesheets();
+        let css_refs: Vec<&str> = inline_css.iter().map(String::as_str).collect();
+        let styled = StyledDocument::compute(&doc, &css_refs, &StyleConfig::default());
+
+        assert_eq!(styled.font_faces.len(), 1);
+        assert_eq!(styled.font_faces[0].family, "CustomBrand");
+        assert_eq!(styled.font_faces[0].url, "https://example.com/fonts/brand.woff2");
+
+        let b_id = doc.get_element_by_id("b").unwrap();
+        let bs = styled.get(b_id).unwrap();
+        assert!(bs.is_fixed());
+        let (tx, ty) = bs.transform_translate(100.0, 100.0);
+        assert!((tx - 12.0).abs() < 0.01 && (ty + 8.0).abs() < 0.01);
+        let grad = bs.background_linear_gradient().expect("gradient parsed");
+        assert!((grad.angle_deg - 90.0).abs() < 0.1);
+        assert_eq!(grad.stops.len(), 2);
+        assert_eq!(grad.stops[0].1, RgbaColor::from_rgba(255, 0, 0, 255));
+        assert_eq!(grad.stops[1].1, RgbaColor::from_rgba(0, 0, 255, 255));
     }
 }

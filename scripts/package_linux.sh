@@ -27,11 +27,40 @@ trap 'rm -rf "${STAGE}"' EXIT
 
 echo "==> Packaging borgor-browser v${VERSION} into ${OUT_DIR}"
 
+bundle_gst_plugins() {
+  local dest_dir="$1"
+  local gst_sys_dir=""
+  for cand in /usr/lib/x86_64-linux-gnu/gstreamer-1.0 /usr/lib64/gstreamer-1.0 /usr/lib/gstreamer-1.0; do
+    if [[ -d "$cand" ]]; then
+      gst_sys_dir="$cand"
+      break
+    fi
+  done
+  if [[ -z "$gst_sys_dir" ]]; then
+    return 0
+  fi
+  mkdir -p "$dest_dir"
+  local plugins=(
+    libgstcoreelements.so libgstplayback.so libgsttypefindfunctions.so
+    libgstaudioconvert.so libgstaudioresample.so libgstvideoconvertscale.so
+    libgstapp.so libgstisomp4.so libgstmatroska.so libgstlibav.so
+    libgstvpx.so libgstopenh264.so libgstx264.so libgstdav1d.so
+    libgstopus.so libgstmpg123.so libgsthls.so libgstdash.so
+    libgstautodetect.so libgstalsa.so libgstpulseaudio.so
+  )
+  for p in "${plugins[@]}"; do
+    if [[ -f "${gst_sys_dir}/${p}" ]]; then
+      install -m 0644 "${gst_sys_dir}/${p}" "${dest_dir}/${p}"
+    fi
+  done
+}
+
 # 1. Universal portable .tar.gz bundle (works on any Linux distro via ./install.sh)
 TAR_NAME="borgor-browser-${VERSION}-linux-x86_64"
 TAR_STAGE="${STAGE}/${TAR_NAME}"
 mkdir -p "${TAR_STAGE}"
 install -m 0755 "${BIN_PATH}" "${TAR_STAGE}/borgor-browser"
+bundle_gst_plugins "${TAR_STAGE}/gstreamer-1.0"
 install -m 0644 "${DESKTOP_FILE}" "${TAR_STAGE}/borgor-browser.desktop"
 install -m 0644 "${ICON_FILE}" "${TAR_STAGE}/borgor-browser.svg"
 install -m 0755 "${INSTALL_SCRIPT}" "${TAR_STAGE}/install.sh"
@@ -194,6 +223,7 @@ if command -v appimagetool >/dev/null 2>&1; then
     "${APPDIR}/usr/share/icons/hicolor/scalable/apps"
 
   install -m 0755 "${BIN_PATH}" "${APPDIR}/usr/bin/borgor-browser"
+  bundle_gst_plugins "${APPDIR}/usr/bin/gstreamer-1.0"
   install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/borgor-browser.desktop"
   install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/usr/share/applications/borgor-browser.desktop"
   install -m 0644 "${ICON_FILE}" "${APPDIR}/borgor-browser.svg"

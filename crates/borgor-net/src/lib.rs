@@ -42,16 +42,30 @@ pub struct DownloadItem {
     pub stopped: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FetchedResource {
     pub requested_url: String,
     pub final_url: String,
     pub status: u16,
     pub content_type: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
     pub bytes: Vec<u8>,
 }
 
 impl FetchedResource {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn is_attachment(&self) -> bool {
+        self.header("content-disposition")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("attachment"))
+    }
+
     pub fn as_text(&self) -> String {
         let charset_label = self
             .content_type
@@ -88,6 +102,7 @@ pub struct NetPolicy {
     pub do_not_track: bool,
     pub tracking_protection: bool,
     pub download_dir: PathBuf,
+    pub data_dir: Option<PathBuf>,
 }
 
 impl Default for NetPolicy {
@@ -97,6 +112,7 @@ impl Default for NetPolicy {
             do_not_track: true,
             tracking_protection: true,
             download_dir: PathBuf::from("downloads"),
+            data_dir: None,
         }
     }
 }
@@ -106,6 +122,7 @@ pub struct NetworkClient {
     http: reqwest::blocking::Client,
     policy: Arc<Mutex<NetPolicy>>,
     cache: Arc<Mutex<HashMap<String, FetchedResource>>>,
+    cookies: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     downloads: Arc<Mutex<Vec<DownloadItem>>>,
     blocked_domains: Arc<HashSet<&'static str>>,
 }
@@ -136,10 +153,18 @@ impl NetworkClient {
         .into_iter()
         .collect();
 
+        let loaded_cookies = policy
+            .data_dir
+            .as_ref()
+            .and_then(|d| fs::read_to_string(d.join("cookies.json")).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
         Ok(Self {
             http,
             policy: Arc::new(Mutex::new(policy)),
             cache: Arc::new(Mutex::new(HashMap::new())),
+            cookies: Arc::new(Mutex::new(loaded_cookies)),
             downloads: Arc::new(Mutex::new(Vec::new())),
             blocked_domains: Arc::new(blocked),
         })
@@ -154,6 +179,13 @@ impl NetworkClient {
     pub fn clear_cache_and_reset(&self) {
         if let Ok(mut cache) = self.cache.lock() {
             cache.clear();
+        }
+        if let Ok(mut ck) = self.cookies.lock() {
+            ck.clear();
+        }
+        if let Some(dir) = self.policy.lock().ok().and_then(|p| p.data_dir.clone()) {
+            let _ = fs::remove_dir_all(dir.join("http_cache"));
+            let _ = fs::remove_file(dir.join("cookies.json"));
         }
         if let Ok(mut dls) = self.downloads.lock() {
             dls.clear();
@@ -188,27 +220,74 @@ impl NetworkClient {
     }
 
     pub fn fetch(&self, raw_url: &str, bypass_cache: bool) -> Result<FetchedResource, NetError> {
-        if !bypass_cache
-            && let Ok(cache) = self.cache.lock()
-            && let Some(hit) = cache.get(raw_url)
-        {
-            return Ok(hit.clone());
+        if !bypass_cache {
+            if let Ok(cache) = self.cache.lock()
+                && let Some(hit) = cache.get(raw_url)
+            {
+                return Ok(hit.clone());
+            }
+            if let Some(hit) = self.load_disk_cache(raw_url) {
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.insert(raw_url.to_string(), hit.clone());
+                }
+                return Ok(hit);
+            }
         }
 
         let res = self.fetch_uncached(raw_url)?;
-        if res.status < 400
-            && res.bytes.len() <= 8 * 1024 * 1024
-            && let Ok(mut cache) = self.cache.lock()
-        {
-            if cache.len() > 256 {
-                cache.clear();
+        if res.status < 400 && res.bytes.len() <= 8 * 1024 * 1024 {
+            if let Ok(mut cache) = self.cache.lock() {
+                if cache.len() > 256 {
+                    cache.clear();
+                }
+                cache.insert(raw_url.to_string(), res.clone());
             }
-            cache.insert(raw_url.to_string(), res.clone());
+            self.save_disk_cache(raw_url, &res);
         }
         Ok(res)
     }
 
+    pub fn fetch_many(&self, urls: &[String]) -> Vec<(String, Result<FetchedResource, NetError>)> {
+        if urls.len() <= 1 {
+            return urls
+                .iter()
+                .map(|u| (u.clone(), self.fetch(u, false)))
+                .collect();
+        }
+        let mut results = Vec::with_capacity(urls.len());
+        for chunk in urls.chunks(8) {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|u| {
+                        let url_owned = u.clone();
+                        let handle = s.spawn(move || self.fetch(&url_owned, false));
+                        (u.clone(), handle)
+                    })
+                    .collect();
+                for (u, h) in handles {
+                    let res = h.join().unwrap_or_else(|_| {
+                        Err(NetError::Http {
+                            url: u.clone(),
+                            message: "Worker thread panicked".to_string(),
+                        })
+                    });
+                    results.push((u, res));
+                }
+            });
+        }
+        results
+    }
+
     pub fn download_file(&self, url: &str) -> Result<DownloadItem, NetError> {
+        let fetched = self.fetch_uncached(url)?;
+        self.save_resource_as_download(&fetched)
+    }
+
+    pub fn save_resource_as_download(
+        &self,
+        fetched: &FetchedResource,
+    ) -> Result<DownloadItem, NetError> {
         let dl_dir = self
             .policy
             .lock()
@@ -219,15 +298,23 @@ impl NetworkClient {
             source: e,
         })?;
 
-        let fetched = self.fetch_uncached(url)?;
+        let cd_filename = fetched.header("content-disposition").and_then(|cd| {
+            cd.split(';')
+                .find_map(|p| p.trim().strip_prefix("filename="))
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .filter(|s| !s.is_empty())
+        });
         let parsed = Url::parse(&fetched.final_url).ok();
-        let filename = parsed
-            .as_ref()
-            .and_then(|u| u.path_segments())
-            .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
-            .filter(|name| !name.is_empty())
-            .unwrap_or("download.bin")
-            .to_string();
+        let filename = cd_filename
+            .or_else(|| {
+                parsed
+                    .as_ref()
+                    .and_then(|u| u.path_segments())
+                    .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "download.bin".to_string());
         let target = dl_dir.join(&filename);
         let len = fetched.bytes.len() as u64;
         fs::write(&target, &fetched.bytes).map_err(|e| NetError::Io {
@@ -237,7 +324,7 @@ impl NetworkClient {
 
         let item = DownloadItem {
             filename,
-            url: fetched.final_url,
+            url: fetched.final_url.clone(),
             target_path: target.display().to_string(),
             current_bytes: len,
             total_bytes: len,
@@ -252,6 +339,16 @@ impl NetworkClient {
     }
 
     fn fetch_uncached(&self, raw_url: &str) -> Result<FetchedResource, NetError> {
+        self.request_with_options("GET", raw_url, &[], None)
+    }
+
+    pub fn request_with_options(
+        &self,
+        method: &str,
+        raw_url: &str,
+        custom_headers: &[(String, String)],
+        body: Option<&str>,
+    ) -> Result<FetchedResource, NetError> {
         if raw_url.starts_with("data:") {
             return parse_data_url(raw_url);
         }
@@ -261,6 +358,7 @@ impl NetworkClient {
                 final_url: raw_url.to_string(),
                 status: 200,
                 content_type: "text/html; charset=utf-8".to_string(),
+                headers: Vec::new(),
                 bytes: b"<!doctype html><html><head><title>Blank</title></head><body></body></html>"
                     .to_vec(),
             });
@@ -282,6 +380,7 @@ impl NetworkClient {
                 final_url: parsed.to_string(),
                 status: 200,
                 content_type: guess_mime_from_path(&path).to_string(),
+                headers: Vec::new(),
                 bytes,
             });
         }
@@ -306,12 +405,41 @@ impl NetworkClient {
             let _ = parsed.set_scheme("https");
         }
 
-        let mut req = self.http.get(parsed.as_str()).header(
+        let req_method = reqwest::Method::from_bytes(method.trim().as_bytes())
+            .unwrap_or(reqwest::Method::GET);
+        let mut req = self.http.request(req_method, parsed.as_str()).header(
             reqwest::header::ACCEPT,
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/png,image/svg+xml,*/*;q=0.8",
         );
         if policy.do_not_track {
             req = req.header("DNT", "1");
+        }
+        if let Some(host) = parsed.host_str()
+            && let Ok(jar) = self.cookies.lock()
+            && let Some(map) = jar.get(&host.to_ascii_lowercase())
+            && !map.is_empty()
+        {
+            let cookie_hdr = map
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            req = req.header(reqwest::header::COOKIE, cookie_hdr);
+        }
+        for (k, v) in custom_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(b) = body {
+            if !custom_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                req = req.header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                );
+            }
+            req = req.body(b.to_string());
         }
 
         let resp = req.send().map_err(|e| NetError::Http {
@@ -321,12 +449,42 @@ impl NetworkClient {
 
         let status = resp.status().as_u16();
         let final_url = resp.url().to_string();
+        let resp_headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+            .collect();
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_string();
+
+        // Persist any Set-Cookie headers
+        if let Ok(final_parsed) = Url::parse(&final_url)
+            && let Some(host) = final_parsed.host_str()
+        {
+            let mut updated = false;
+            if let Ok(mut jar) = self.cookies.lock() {
+                let entry = jar.entry(host.to_ascii_lowercase()).or_default();
+                for (k, v) in &resp_headers {
+                    if k.eq_ignore_ascii_case("set-cookie")
+                        && let Some((kv, _)) = v.split_once(';').or(Some((v.as_str(), "")))
+                        && let Some((cname, cval)) = kv.split_once('=')
+                    {
+                        entry.insert(cname.trim().to_string(), cval.trim().to_string());
+                        updated = true;
+                    }
+                }
+                if updated && let Some(ref dir) = policy.data_dir {
+                    let _ = fs::create_dir_all(dir);
+                    if let Ok(s) = serde_json::to_string(&*jar) {
+                        let _ = fs::write(dir.join("cookies.json"), s);
+                    }
+                }
+            }
+        }
 
         let bytes = resp
             .bytes()
@@ -341,8 +499,45 @@ impl NetworkClient {
             final_url,
             status,
             content_type,
+            headers: resp_headers,
             bytes,
         })
+    }
+
+    fn disk_cache_path(&self, raw_url: &str) -> Option<PathBuf> {
+        let dir = self
+            .policy
+            .lock()
+            .ok()?
+            .data_dir
+            .as_ref()?
+            .join("http_cache");
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        raw_url.hash(&mut h);
+        Some(dir.join(format!("{:016x}.json", h.finish())))
+    }
+
+    fn load_disk_cache(&self, raw_url: &str) -> Option<FetchedResource> {
+        let path = self.disk_cache_path(raw_url)?;
+        let raw = fs::read_to_string(path).ok()?;
+        let res: FetchedResource = serde_json::from_str(&raw).ok()?;
+        if res.requested_url == raw_url {
+            Some(res)
+        } else {
+            None
+        }
+    }
+
+    fn save_disk_cache(&self, raw_url: &str, res: &FetchedResource) {
+        if let Some(path) = self.disk_cache_path(raw_url)
+            && let Some(parent) = path.parent()
+        {
+            let _ = fs::create_dir_all(parent);
+            if let Ok(s) = serde_json::to_string(res) {
+                let _ = fs::write(path, s);
+            }
+        }
     }
 
     fn is_tracker_host(&self, host: &str) -> bool {
@@ -415,6 +610,7 @@ pub fn parse_data_url(raw_url: &str) -> Result<FetchedResource, NetError> {
         final_url: raw_url.to_string(),
         status: 200,
         content_type,
+        headers: Vec::new(),
         bytes,
     })
 }
@@ -502,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_relative_links_and_blocks_trackers() {
+    fn resolves_relative_links_blocks_trackers_and_fetches_concurrently() {
         assert_eq!(
             NetworkClient::resolve_url("https://example.com/docs/page.html", "../app.css")
                 .as_deref(),
@@ -513,5 +709,24 @@ mod tests {
             .fetch("https://www.google-analytics.com/collect", true)
             .unwrap_err();
         assert!(matches!(err, NetError::BlockedTracker(_)));
+
+        let batch = client.fetch_many(&[
+            "data:text/plain,One".to_string(),
+            "data:text/plain,Two".to_string(),
+            "data:text/plain,Three".to_string(),
+        ]);
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].1.as_ref().unwrap().as_text(), "One");
+        assert_eq!(batch[2].1.as_ref().unwrap().as_text(), "Three");
+
+        let dl = FetchedResource {
+            requested_url: "https://example.com/file.zip".into(),
+            final_url: "https://example.com/file.zip".into(),
+            status: 200,
+            content_type: "application/zip".into(),
+            headers: vec![("content-disposition".into(), "attachment; filename=\"test.zip\"".into())],
+            bytes: vec![1, 2, 3],
+        };
+        assert!(dl.is_attachment());
     }
 }

@@ -82,6 +82,7 @@ pub fn icon_button(
         paint_icon(ui.painter(), icon_rect, icon, color);
     }
 
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
     response.on_hover_text(tooltip)
 }
 

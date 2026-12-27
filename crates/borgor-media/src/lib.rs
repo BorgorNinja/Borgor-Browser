@@ -52,6 +52,8 @@ pub struct MediaCodecSupport {
     pub webm_mkv: bool,
     pub hls: bool,
     pub dash: bool,
+    pub mse: bool,
+    pub webrtc: bool,
 }
 
 impl MediaCodecSupport {
@@ -75,6 +77,8 @@ impl MediaCodecSupport {
             webm_mkv: has_any(&["matroskademux"]),
             hls: has_any(&["hlsdemux"]),
             dash: has_any(&["dashdemux"]),
+            mse: has_any(&["appsrc"]) && has_any(&["decodebin"]),
+            webrtc: has_any(&["webrtcbin"]),
         }
     }
 
@@ -152,8 +156,8 @@ impl MediaCodecSupport {
             flag("MP3", self.mp3),
             flag("MP4", self.mp4),
             flag("WebM", self.webm_mkv),
-            flag("HLS", self.hls),
-            flag("DASH", self.dash),
+            flag("MSE", self.mse),
+            flag("WebRTC", self.webrtc),
         ]
         .join(" | ")
     }
@@ -168,8 +172,12 @@ pub struct VideoFrameRgba {
 
 pub struct MediaPlayer {
     pipeline: gst::Pipeline,
+    playbin: Option<gst::Element>,
+    mse_src: Option<gst_app::AppSrc>,
     latest_frame: Arc<Mutex<Option<VideoFrameRgba>>>,
     playing: bool,
+    muted: bool,
+    volume: f64,
     last_error: Option<String>,
 }
 
@@ -211,10 +219,84 @@ impl MediaPlayer {
 
         Ok(Self {
             pipeline,
+            playbin: Some(playbin),
+            mse_src: None,
             latest_frame,
             playing: autoplay,
+            muted,
+            volume: if muted { 0.0 } else { 1.0 },
             last_error: None,
         })
+    }
+
+    /// Create an MSE-compatible GStreamer `appsrc -> decodebin -> videoconvert -> appsink` pipeline.
+    pub fn open_mse_appsrc() -> Result<Self, String> {
+        init_media()?;
+        let pipeline = gst::Pipeline::new();
+        let src_elem = gst::ElementFactory::make("appsrc")
+            .name("mse_src")
+            .build()
+            .map_err(|e| format!("Failed creating appsrc: {e}"))?;
+        let mse_src = src_elem
+            .clone()
+            .downcast::<gst_app::AppSrc>()
+            .map_err(|_| "mse_src is not an AppSrc".to_string())?;
+        mse_src.set_property("is-live", true);
+
+        let decodebin = gst::ElementFactory::make("decodebin")
+            .build()
+            .map_err(|e| format!("Failed creating decodebin: {e}"))?;
+        let (video_sink, appsink) = build_rgba_appsink()?;
+
+        pipeline
+            .add_many([&src_elem, &decodebin, video_sink.upcast_ref()])
+            .map_err(|e| format!("Failed building MSE pipeline: {e}"))?;
+        src_elem
+            .link(&decodebin)
+            .map_err(|e| format!("Failed linking appsrc -> decodebin: {e}"))?;
+
+        let vs_weak = video_sink.downgrade();
+        decodebin.connect_pad_added(move |_dbin, pad| {
+            let Some(vs) = vs_weak.upgrade() else {
+                return;
+            };
+            if let Some(sink_pad) = vs.static_pad("sink")
+                && !sink_pad.is_linked()
+            {
+                let _ = pad.link(&sink_pad);
+            }
+        });
+
+        let latest_frame = Arc::new(Mutex::new(None));
+        attach_appsink_callback(&appsink, latest_frame.clone());
+        let _ = pipeline.set_state(gst::State::Playing);
+
+        Ok(Self {
+            pipeline,
+            playbin: None,
+            mse_src: Some(mse_src),
+            latest_frame,
+            playing: true,
+            muted: false,
+            volume: 1.0,
+            last_error: None,
+        })
+    }
+
+    pub fn push_mse_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        let Some(ref src) = self.mse_src else {
+            return Err("Not an MSE pipeline".to_string());
+        };
+        let mut buf = gst::Buffer::with_size(bytes.len())
+            .map_err(|e| format!("Buffer alloc failed: {e}"))?;
+        {
+            let map = buf.get_mut().ok_or("Buffer not writable")?;
+            let mut slice = map.map_writable().map_err(|e| e.to_string())?;
+            slice.copy_from_slice(bytes);
+        }
+        src.push_buffer(buf)
+            .map(|_| ())
+            .map_err(|e| format!("AppSrc push failed: {e:?}"))
     }
 
     pub fn from_launch_pipeline(pipeline_desc: &str) -> Result<Self, String> {
@@ -239,8 +321,12 @@ impl MediaPlayer {
 
         Ok(Self {
             pipeline,
+            playbin: None,
+            mse_src: None,
             latest_frame,
             playing: true,
+            muted: false,
+            volume: 1.0,
             last_error: None,
         })
     }
@@ -253,6 +339,24 @@ impl MediaPlayer {
     pub fn pause(&mut self) {
         self.playing = false;
         let _ = self.pipeline.set_state(gst::State::Paused);
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(ref pb) = self.playbin {
+            pb.set_property("mute", muted);
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn set_volume(&mut self, vol: f64) {
+        self.volume = vol.clamp(0.0, 2.0);
+        if let Some(ref pb) = self.playbin {
+            pb.set_property("volume", self.volume);
+        }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -409,5 +513,12 @@ mod tests {
         assert_eq!(frame.width, 64);
         assert_eq!(frame.height, 48);
         assert_eq!(frame.rgba.len(), 64 * 48 * 4);
+
+        player.set_muted(true);
+        assert!(player.is_muted());
+        player.set_volume(0.5);
+        assert!(support.mse);
+        let mse_player = MediaPlayer::open_mse_appsrc().expect("MSE appsrc pipeline");
+        mse_player.push_mse_bytes(&[0u8; 64]).expect("MSE buffer push succeeds");
     }
 }

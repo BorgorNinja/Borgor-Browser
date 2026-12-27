@@ -11,4 +11,5 @@ borgor-media = { path = "../borgor-media" }
 borgor-net = { path = "../borgor-net" }
 borgor-paint = { path = "../borgor-paint" }
 borgor-style = { path = "../borgor-style" }
+serde_json = "1"
 url = "2.5"

@@ -1,12 +1,19 @@
+pub mod canvas2d;
+pub mod idb;
+pub mod websocket;
+
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char};
+use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use borgor_dom::{Document, NodeId, NodeKind};
+use canvas2d::CanvasSurface;
+use idb::IndexedDbStore;
 use mozjs::context::{JSContext, RawJSContext};
 use mozjs::gc::{Handle, RootedTraceableBox};
 use mozjs::jsapi::{CallArgs, Heap, JSObject, OnNewGlobalHookOption, Value};
@@ -22,6 +29,36 @@ use mozjs::rust::{
     evaluate_script,
 };
 use url::Url;
+use websocket::{WsConnection, WsEvent};
+
+pub type FetchCallback = Arc<
+    dyn Fn(
+            &str,
+            &str,
+            &[(String, String)],
+            Option<&str>,
+        ) -> Result<(u16, String, Vec<(String, String)>, String), String>
+        + Send
+        + Sync,
+>;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NodeLayoutMetric {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MutationEventRecord {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub target: usize,
+    pub attribute_name: Option<String>,
+    pub added_nodes: Vec<usize>,
+    pub removed_nodes: Vec<usize>,
+}
 
 pub struct JsEngineOwner {
     engine: JSEngine,
@@ -73,19 +110,43 @@ pub struct ScheduledTimer {
     pub interval: bool,
 }
 
-#[derive(Debug)]
 pub struct JsSharedState {
     pub doc: Document,
     pub console_logs: Vec<ConsoleEntry>,
     pub timers: Vec<ScheduledTimer>,
     pub next_timer_id: u32,
     pub pending_navigation: Option<String>,
+    pub pending_popups: Vec<String>,
+    pub pending_history_url: Option<String>,
+    pub pending_scroll: Option<(f32, f32)>,
+    pub pending_media_cmds: Vec<(NodeId, String)>,
+    pub pending_form_submit: Option<NodeId>,
     pub local_storage: HashMap<String, String>,
     pub session_storage: HashMap<String, String>,
     pub dark_mode: bool,
     pub viewport_width: f32,
     pub viewport_height: f32,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub layout_metrics: HashMap<NodeId, NodeLayoutMetric>,
+    pub canvases: HashMap<NodeId, CanvasSurface>,
+    pub idb: IndexedDbStore,
+    pub websockets: HashMap<u32, WsConnection>,
+    pub ws_events: Arc<Mutex<VecDeque<WsEvent>>>,
+    pub next_ws_id: u32,
+    pub mutation_queue: Vec<MutationEventRecord>,
+    pub layout_metrics_changed: bool,
+    pub fetch_cb: Option<FetchCallback>,
     pub dom_dirty: bool,
+}
+
+impl std::fmt::Debug for JsSharedState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsSharedState")
+            .field("url", &self.doc.base_url)
+            .field("dom_dirty", &self.dom_dirty)
+            .finish()
+    }
 }
 
 impl JsSharedState {
@@ -96,13 +157,33 @@ impl JsSharedState {
             timers: Vec::new(),
             next_timer_id: 1,
             pending_navigation: None,
+            pending_popups: Vec::new(),
+            pending_history_url: None,
+            pending_scroll: None,
+            pending_media_cmds: Vec::new(),
+            pending_form_submit: None,
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
             dark_mode,
             viewport_width,
             viewport_height,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            layout_metrics: HashMap::new(),
+            canvases: HashMap::new(),
+            idb: IndexedDbStore::new(None),
+            websockets: HashMap::new(),
+            ws_events: Arc::new(Mutex::new(VecDeque::new())),
+            next_ws_id: 1,
+            mutation_queue: Vec::new(),
+            layout_metrics_changed: false,
+            fetch_cb: None,
             dom_dirty: false,
         }
+    }
+
+    pub fn set_data_dir(&mut self, dir: Option<PathBuf>) {
+        self.idb.set_data_dir(dir);
     }
 }
 
@@ -216,6 +297,9 @@ impl JsSession {
                 (c"__borgor_is_dark", Some(native_is_dark), 0),
                 (c"__borgor_get_url", Some(native_get_url), 0),
                 (c"__borgor_navigate", Some(native_navigate), 1),
+                (c"__borgor_open_popup", Some(native_open_popup), 1),
+                (c"__borgor_history_url", Some(native_history_url), 1),
+                (c"__borgor_scroll_to", Some(native_scroll_to), 2),
                 (c"__borgor_set_timer", Some(native_set_timer), 3),
                 (c"__borgor_clear_timer", Some(native_clear_timer), 1),
                 (c"__borgor_storage_get", Some(native_storage_get), 2),
@@ -229,16 +313,35 @@ impl JsSession {
                 (c"__borgor_get_text", Some(native_get_text), 1),
                 (c"__borgor_set_text", Some(native_set_text), 2),
                 (c"__borgor_set_html", Some(native_set_html), 2),
+                (c"__borgor_get_inner_html", Some(native_get_inner_html), 1),
+                (c"__borgor_get_outer_html", Some(native_get_outer_html), 1),
                 (c"__borgor_get_attr", Some(native_get_attr), 2),
                 (c"__borgor_set_attr", Some(native_set_attr), 3),
                 (c"__borgor_remove_attr", Some(native_remove_attr), 2),
+                (c"__borgor_list_attrs", Some(native_list_attrs), 1),
                 (c"__borgor_get_form_value", Some(native_get_form_value), 1),
                 (c"__borgor_set_form_value", Some(native_set_form_value), 2),
                 (c"__borgor_create_element", Some(native_create_element), 1),
                 (c"__borgor_create_text", Some(native_create_text), 1),
                 (c"__borgor_append_child", Some(native_append_child), 2),
+                (c"__borgor_insert_before", Some(native_insert_before), 3),
+                (c"__borgor_clone_node", Some(native_clone_node), 2),
                 (c"__borgor_remove_child", Some(native_remove_child), 2),
                 (c"__borgor_remove_self", Some(native_remove_self), 1),
+                (c"__borgor_parent_node", Some(native_parent_node), 1),
+                (c"__borgor_children", Some(native_children), 1),
+                (c"__borgor_sibling", Some(native_sibling), 2),
+                (c"__borgor_node_info", Some(native_node_info), 1),
+                (c"__borgor_ancestor_chain", Some(native_ancestor_chain), 1),
+                (c"__borgor_layout_rect", Some(native_layout_rect), 1),
+                (c"__borgor_http_request", Some(native_http_request), 4),
+                (c"__borgor_canvas_op", Some(native_canvas_op), 4),
+                (c"__borgor_idb_op", Some(native_idb_op), 2),
+                (c"__borgor_ws_connect", Some(native_ws_connect), 1),
+                (c"__borgor_ws_send", Some(native_ws_send), 2),
+                (c"__borgor_ws_close", Some(native_ws_close), 3),
+                (c"__borgor_media_cmd", Some(native_media_cmd), 2),
+                (c"__borgor_submit_form", Some(native_submit_form), 1),
             ];
 
             for &(name, func, nargs) in defs {
@@ -272,293 +375,43 @@ impl JsSession {
             "null".to_string()
         };
 
+        let cfg = serde_json::json!({
+            "ua": self.user_agent,
+            "protocol": protocol,
+            "host_with_port": host_with_port,
+            "host": host,
+            "port": port,
+            "pathname": parsed.path(),
+            "search": parsed.query().map(|q| format!("?{q}")).unwrap_or_default(),
+            "hash": parsed.fragment().map(|f| format!("#{f}")).unwrap_or_default(),
+            "origin": origin,
+        });
         let init_script = format!(
-            r###"
-            (function(g) {{
-                g.window = g;
-                g.self = g;
-                g.globalThis = g;
-                g.innerWidth = __borgor_viewport_w();
-                g.innerHeight = __borgor_viewport_h();
-                g.devicePixelRatio = 1;
-
-                g.console = {{
-                    log: function() {{ __borgor_console(0, Array.prototype.slice.call(arguments).map(String).join(" ")); }},
-                    info: function() {{ __borgor_console(1, Array.prototype.slice.call(arguments).map(String).join(" ")); }},
-                    warn: function() {{ __borgor_console(2, Array.prototype.slice.call(arguments).map(String).join(" ")); }},
-                    error: function() {{ __borgor_console(3, Array.prototype.slice.call(arguments).map(String).join(" ")); }},
-                    debug: function() {{ __borgor_console(0, Array.prototype.slice.call(arguments).map(String).join(" ")); }},
-                }};
-
-                g.navigator = {{
-                    userAgent: {ua},
-                    appVersion: {ua},
-                    platform: "Linux x86_64",
-                    language: "en-US",
-                    languages: ["en-US", "en"],
-                    webdriver: false,
-                    hardwareConcurrency: 8,
-                    cookieEnabled: true,
-                    onLine: true,
-                    vendor: "BorgorBrowser"
-                }};
-
-                g.location = {{
-                    get href() {{ return __borgor_get_url(); }},
-                    set href(v) {{ __borgor_navigate(String(v)); }},
-                    protocol: {protocol},
-                    host: {host_with_port},
-                    hostname: {host},
-                    port: {port},
-                    pathname: {pathname},
-                    search: {search},
-                    hash: {hash},
-                    origin: {origin},
-                    assign: function(v) {{ __borgor_navigate(String(v)); }},
-                    replace: function(v) {{ __borgor_navigate(String(v)); }},
-                    toString: function() {{ return __borgor_get_url(); }}
-                }};
-
-                g.__borgor_timers = Object.create(null);
-                g.setTimeout = function(cb, delay) {{
-                    var ms = Number(delay) || 0;
-                    if (typeof cb === "function") {{
-                        var slot = "__borgor_cb_" + Math.random().toString(36).slice(2);
-                        g.__borgor_timers[slot] = cb;
-                        return __borgor_set_timer("globalThis.__borgor_timers['" + slot + "'](); delete globalThis.__borgor_timers['" + slot + "'];", ms, false);
-                    }}
-                    return __borgor_set_timer(String(cb), ms, false);
-                }};
-                g.clearTimeout = function(id) {{ __borgor_clear_timer(Number(id) || 0); }};
-                g.setInterval = function(cb, delay) {{
-                    var ms = Math.max(16, Number(delay) || 16);
-                    if (typeof cb === "function") {{
-                        var slot = "__borgor_iv_" + Math.random().toString(36).slice(2);
-                        g.__borgor_timers[slot] = cb;
-                        return __borgor_set_timer("globalThis.__borgor_timers['" + slot + "']();", ms, true);
-                    }}
-                    return __borgor_set_timer(String(cb), ms, true);
-                }};
-                g.clearInterval = function(id) {{ __borgor_clear_timer(Number(id) || 0); }};
-                g.requestAnimationFrame = function(cb) {{ return g.setTimeout(function() {{ cb(Date.now()); }}, 16); }};
-                g.cancelAnimationFrame = function(id) {{ g.clearTimeout(id); }};
-
-                function makeStorage(kind) {{
-                    return {{
-                        getItem: function(k) {{ return __borgor_storage_get(kind, String(k)); }},
-                        setItem: function(k, v) {{ __borgor_storage_set(kind, String(k), String(v)); }},
-                        removeItem: function(k) {{ __borgor_storage_remove(kind, String(k)); }},
-                        clear: function() {{ __borgor_storage_clear(kind); }}
-                    }};
-                }}
-                g.localStorage = makeStorage(0);
-                g.sessionStorage = makeStorage(1);
-
-                g.matchMedia = function(query) {{
-                    var dark = __borgor_is_dark();
-                    var q = String(query).toLowerCase();
-                    var matches = q.indexOf("prefers-color-scheme: dark") !== -1 ? dark :
-                                  (q.indexOf("prefers-color-scheme: light") !== -1 ? !dark : false);
-                    return {{
-                        media: query,
-                        matches: matches,
-                        addListener: function() {{}},
-                        removeListener: function() {{}},
-                        addEventListener: function() {{}},
-                        removeEventListener: function() {{}}
-                    }};
-                }};
-
-                g.Event = function(type, opts) {{
-                    this.type = String(type);
-                    this.bubbles = !!(opts && opts.bubbles);
-                    this.cancelable = !!(opts && opts.cancelable);
-                    this.defaultPrevented = false;
-                }};
-                g.Event.prototype.preventDefault = function() {{ this.defaultPrevented = true; }};
-                g.Event.prototype.stopPropagation = function() {{}};
-                g.CustomEvent = function(type, opts) {{
-                    g.Event.call(this, type, opts);
-                    this.detail = opts ? opts.detail : null;
-                }};
-                g.CustomEvent.prototype = Object.create(g.Event.prototype);
-
-                g.__borgor_listeners = Object.create(null);
-                g.addEventListener = function(type, fn) {{
-                    if (typeof fn !== "function") return;
-                    if (!g.__borgor_listeners[type]) g.__borgor_listeners[type] = [];
-                    g.__borgor_listeners[type].push(fn);
-                }};
-                g.removeEventListener = function(type, fn) {{
-                    var list = g.__borgor_listeners[type];
-                    if (!list) return;
-                    g.__borgor_listeners[type] = list.filter(function(x) {{ return x !== fn; }});
-                }};
-                g.dispatchEvent = function(ev) {{
-                    var list = g.__borgor_listeners[ev.type] || [];
-                    for (var i = 0; i < list.length; i++) {{
-                        list[i].call(g, ev);
-                    }}
-                    return !ev.defaultPrevented;
-                }};
-
-                function BorgorElement(nodeId) {{
-                    this.__nodeId = nodeId;
-                    this.__listeners = Object.create(null);
-                    var self = this;
-                    this.classList = {{
-                        add: function() {{
-                            var cur = (__borgor_get_attr(self.__nodeId, "class") || "").split(/\s+/).filter(Boolean);
-                            for (var i = 0; i < arguments.length; i++) {{
-                                if (cur.indexOf(arguments[i]) === -1) cur.push(arguments[i]);
-                            }}
-                            __borgor_set_attr(self.__nodeId, "class", cur.join(" "));
-                        }},
-                        remove: function() {{
-                            var cur = (__borgor_get_attr(self.__nodeId, "class") || "").split(/\s+/).filter(Boolean);
-                            for (var i = 0; i < arguments.length; i++) {{
-                                cur = cur.filter(function(c) {{ return c !== arguments[i]; }});
-                            }}
-                            __borgor_set_attr(self.__nodeId, "class", cur.join(" "));
-                        }},
-                        contains: function(cls) {{
-                            var cur = (__borgor_get_attr(self.__nodeId, "class") || "").split(/\s+/).filter(Boolean);
-                            return cur.indexOf(cls) !== -1;
-                        }},
-                        toggle: function(cls) {{
-                            if (this.contains(cls)) {{ this.remove(cls); return false; }}
-                            this.add(cls); return true;
-                        }}
-                    }};
-                    this.style = new Proxy({{}}, {{
-                        set: function(_t, prop, val) {{
-                            var cssProp = String(prop).replace(/[A-Z]/g, function(m) {{ return "-" + m.toLowerCase(); }});
-                            var existing = __borgor_get_attr(self.__nodeId, "style") || "";
-                            var next = existing ? existing + "; " + cssProp + ": " + val : cssProp + ": " + val;
-                            __borgor_set_attr(self.__nodeId, "style", next);
-                            return true;
-                        }}
-                    }});
-                }}
-
-                Object.defineProperty(BorgorElement.prototype, "textContent", {{
-                    get: function() {{ return __borgor_get_text(this.__nodeId); }},
-                    set: function(v) {{ __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }}
-                }});
-                Object.defineProperty(BorgorElement.prototype, "innerText", {{
-                    get: function() {{ return __borgor_get_text(this.__nodeId); }},
-                    set: function(v) {{ __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }}
-                }});
-                Object.defineProperty(BorgorElement.prototype, "innerHTML", {{
-                    get: function() {{ return __borgor_get_text(this.__nodeId); }},
-                    set: function(v) {{ __borgor_set_html(this.__nodeId, v == null ? "" : String(v)); }}
-                }});
-                Object.defineProperty(BorgorElement.prototype, "id", {{
-                    get: function() {{ return __borgor_get_attr(this.__nodeId, "id") || ""; }},
-                    set: function(v) {{ __borgor_set_attr(this.__nodeId, "id", String(v)); }}
-                }});
-                Object.defineProperty(BorgorElement.prototype, "className", {{
-                    get: function() {{ return __borgor_get_attr(this.__nodeId, "class") || ""; }},
-                    set: function(v) {{ __borgor_set_attr(this.__nodeId, "class", String(v)); }}
-                }});
-                Object.defineProperty(BorgorElement.prototype, "value", {{
-                    get: function() {{ return __borgor_get_form_value(this.__nodeId); }},
-                    set: function(v) {{ __borgor_set_form_value(this.__nodeId, String(v)); }}
-                }});
-                BorgorElement.prototype.getAttribute = function(k) {{ return __borgor_get_attr(this.__nodeId, String(k)); }};
-                BorgorElement.prototype.setAttribute = function(k, v) {{ __borgor_set_attr(this.__nodeId, String(k), String(v)); }};
-                BorgorElement.prototype.removeAttribute = function(k) {{ __borgor_remove_attr(this.__nodeId, String(k)); }};
-                BorgorElement.prototype.appendChild = function(child) {{
-                    if (child && typeof child.__nodeId === "number") {{
-                        __borgor_append_child(this.__nodeId, child.__nodeId);
-                    }}
-                    return child;
-                }};
-                BorgorElement.prototype.removeChild = function(child) {{
-                    if (child && typeof child.__nodeId === "number") {{
-                        __borgor_remove_child(this.__nodeId, child.__nodeId);
-                    }}
-                    return child;
-                }};
-                BorgorElement.prototype.remove = function() {{ __borgor_remove_self(this.__nodeId); }};
-                BorgorElement.prototype.querySelector = function(sel) {{
-                    var nid = __borgor_query(String(sel));
-                    return nid >= 0 ? wrapNode(nid) : null;
-                }};
-                BorgorElement.prototype.querySelectorAll = function(sel) {{
-                    return __borgor_query_all(String(sel)).split(",").filter(Boolean).map(function(n) {{ return wrapNode(Number(n)); }});
-                }};
-                BorgorElement.prototype.addEventListener = function(type, fn) {{
-                    if (typeof fn !== "function") return;
-                    if (!this.__listeners[type]) this.__listeners[type] = [];
-                    this.__listeners[type].push(fn);
-                }};
-                BorgorElement.prototype.dispatchEvent = function(ev) {{
-                    var list = this.__listeners[ev.type] || [];
-                    for (var i = 0; i < list.length; i++) {{
-                        list[i].call(this, ev);
-                    }}
-                    return !ev.defaultPrevented;
-                }};
-                BorgorElement.prototype.click = function() {{
-                    this.dispatchEvent(new g.Event("click", {{ bubbles: true, cancelable: true }}));
-                }};
-
-                g.__borgor_elements = Object.create(null);
-                function wrapNode(id) {{
-                    if (id < 0) return null;
-                    if (!g.__borgor_elements[id]) g.__borgor_elements[id] = new BorgorElement(id);
-                    return g.__borgor_elements[id];
-                }}
-                g.__borgor_wrap = wrapNode;
-                g.__borgor_dispatch_node_event = function(nodeId, evType) {{
-                    var el = g.__borgor_elements[nodeId];
-                    if (el) el.dispatchEvent(new g.Event(evType, {{ bubbles: true, cancelable: true }}));
-                }};
-
-                g.document = {{
-                    readyState: "interactive",
-                    get title() {{ return __borgor_get_title(); }},
-                    set title(v) {{ __borgor_set_title(String(v)); }},
-                    get URL() {{ return __borgor_get_url(); }},
-                    get body() {{ return wrapNode(__borgor_query("body")); }},
-                    get head() {{ return wrapNode(__borgor_query("head")); }},
-                    get documentElement() {{ return wrapNode(__borgor_query("html")); }},
-                    getElementById: function(id) {{ return wrapNode(__borgor_query("#" + id)); }},
-                    querySelector: function(sel) {{ return wrapNode(__borgor_query(String(sel))); }},
-                    querySelectorAll: function(sel) {{
-                        return __borgor_query_all(String(sel)).split(",").filter(Boolean).map(function(n) {{ return wrapNode(Number(n)); }});
-                    }},
-                    getElementsByTagName: function(tag) {{
-                        return __borgor_query_all(String(tag)).split(",").filter(Boolean).map(function(n) {{ return wrapNode(Number(n)); }});
-                    }},
-                    getElementsByClassName: function(cls) {{
-                        return __borgor_query_all("." + String(cls)).split(",").filter(Boolean).map(function(n) {{ return wrapNode(Number(n)); }});
-                    }},
-                    createElement: function(tag) {{ return wrapNode(__borgor_create_element(String(tag))); }},
-                    createTextNode: function(txt) {{ return wrapNode(__borgor_create_text(String(txt))); }},
-                    addEventListener: g.addEventListener,
-                    removeEventListener: g.removeEventListener,
-                    dispatchEvent: g.dispatchEvent
-                }};
-            }})(globalThis);
-            "###,
-            ua = js_quote(&self.user_agent),
-            protocol = js_quote(&protocol),
-            host_with_port = js_quote(&host_with_port),
-            host = js_quote(&host),
-            port = js_quote(&port),
-            pathname = js_quote(parsed.path()),
-            search = js_quote(parsed.query().map(|q| format!("?{q}")).as_deref().unwrap_or("")),
-            hash = js_quote(parsed.fragment().map(|f| format!("#{f}")).as_deref().unwrap_or("")),
-            origin = js_quote(&origin),
+            "globalThis.__BORGOR_CFG = {};\n{}",
+            cfg,
+            include_str!("bootstrap.js")
         );
-
         self.evaluate(&init_script, "borgor://bootstrap.js")
             .map(|_| ())
     }
 
     pub fn evaluate(&mut self, source: &str, filename: &str) -> Result<String, String> {
+        let res = self.evaluate_raw(source, filename);
+        if res.is_ok() {
+            let _ = self.evaluate_raw(
+                "if (globalThis.__borgor_drain_microtasks) globalThis.__borgor_drain_microtasks();",
+                "borgor://microtask.js",
+            );
+        }
+        self.flush_observers();
+        let _ = self.evaluate_raw(
+            "if (globalThis.__borgor_drain_microtasks) globalThis.__borgor_drain_microtasks();",
+            "borgor://microtask2.js",
+        );
+        res
+    }
+
+    fn evaluate_raw(&mut self, source: &str, filename: &str) -> Result<String, String> {
         let _guard = ActiveStateGuard::enter(self.shared.clone());
         let mut rt_ref = self.runtime.borrow_mut();
         let cx = rt_ref.cx();
@@ -593,6 +446,122 @@ impl JsSession {
         }
     }
 
+    fn flush_observers(&mut self) {
+        let (mutations, metrics_changed) = if let Ok(mut st) = self.shared.lock() {
+            let muts = std::mem::take(&mut st.mutation_queue);
+            let mc = std::mem::take(&mut st.layout_metrics_changed);
+            (muts, mc)
+        } else {
+            return;
+        };
+        if !mutations.is_empty()
+            && let Ok(json) = serde_json::to_string(&mutations)
+        {
+            let code = format!(
+                "if (globalThis.__borgor_flush_mutations) globalThis.__borgor_flush_mutations({json});"
+            );
+            let _ = self.evaluate_raw(&code, "borgor://mutation.js");
+        }
+        if metrics_changed {
+            let _ = self.evaluate_raw(
+                "if (globalThis.__borgor_flush_resize_observers) globalThis.__borgor_flush_resize_observers();",
+                "borgor://resize.js",
+            );
+        }
+    }
+
+    /// Evaluate ES `<script type="module">` by resolving `import ... from "..."` and `export` declarations.
+    pub fn evaluate_module(
+        &mut self,
+        source: &str,
+        module_url: &str,
+        resolver: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<String, String> {
+        let mut visited = std::collections::HashSet::new();
+        self.evaluate_module_inner(source, module_url, resolver, &mut visited)
+    }
+
+    fn evaluate_module_inner(
+        &mut self,
+        source: &str,
+        module_url: &str,
+        resolver: &dyn Fn(&str) -> Option<String>,
+        visited: &mut std::collections::HashSet<String>,
+    ) -> Result<String, String> {
+        if !visited.insert(module_url.to_string()) {
+            return Ok(String::new());
+        }
+        let base = Url::parse(module_url).ok();
+        let mut transformed = String::new();
+        transformed.push_str("const __exports = {};\nconst import_meta = { url: ");
+        transformed.push_str(&js_quote(module_url));
+        transformed.push_str(" };\n");
+
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("import ")
+                && let Some((bindings, spec_part)) = rest.rsplit_once(" from ")
+            {
+                let dep_spec = spec_part.trim().trim_end_matches(';').trim_matches(|c| c == '"' || c == '\'');
+                let resolved_dep = base
+                    .as_ref()
+                    .and_then(|b| b.join(dep_spec).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| dep_spec.to_string());
+                if !visited.contains(&resolved_dep)
+                    && let Some(dep_src) = resolver(&resolved_dep)
+                {
+                    let _ = self.evaluate_module_inner(&dep_src, &resolved_dep, resolver, visited);
+                }
+                let b = bindings.trim();
+                let mod_expr = format!("(globalThis.__borgor_modules[{}] || {{}})", js_quote(&resolved_dep));
+                if b.starts_with('{') && b.ends_with('}') {
+                    transformed.push_str(&format!("const {b} = {mod_expr};\n"));
+                } else if let Some(ns) = b.strip_prefix("* as ") {
+                    transformed.push_str(&format!("const {} = {mod_expr};\n", ns.trim()));
+                } else if !b.is_empty() {
+                    transformed.push_str(&format!("const {b} = {mod_expr}.default;\n"));
+                }
+                continue;
+            }
+            if let Some(after_exp) = trimmed.strip_prefix("export default ") {
+                transformed.push_str(&format!("__exports.default = {after_exp}\n"));
+            } else if let Some(after_fn) = trimmed.strip_prefix("export function ") {
+                let name = after_fn
+                    .split('(')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                transformed.push_str(&format!("function {after_fn}\n__exports.{name} = {name};\n"));
+            } else if let Some(after_c) = trimmed.strip_prefix("export const ") {
+                if let Some((lhs, rhs)) = after_c.split_once('=') {
+                    let name = lhs.trim();
+                    transformed.push_str(&format!("const {name} = {rhs}\n__exports.{name} = {name};\n"));
+                } else {
+                    transformed.push_str(line);
+                    transformed.push('\n');
+                }
+            } else if let Some(after_l) = trimmed.strip_prefix("export let ") {
+                if let Some((lhs, rhs)) = after_l.split_once('=') {
+                    let name = lhs.trim();
+                    transformed.push_str(&format!("let {name} = {rhs}\n__exports.{name} = {name};\n"));
+                } else {
+                    transformed.push_str(line);
+                    transformed.push('\n');
+                }
+            } else {
+                transformed.push_str(line);
+                transformed.push('\n');
+            }
+        }
+        transformed.push_str(&format!(
+            "globalThis.__borgor_modules[{}] = __exports;\n",
+            js_quote(module_url)
+        ));
+        let wrapped = format!("(function() {{\n{transformed}\n}})();");
+        self.evaluate(&wrapped, module_url)
+    }
+
     pub fn dispatch_node_event(&mut self, node_id: NodeId, event_name: &str) {
         let code = format!(
             "if (globalThis.__borgor_dispatch_node_event) globalThis.__borgor_dispatch_node_event({}, {});",
@@ -614,6 +583,32 @@ impl JsSession {
     }
 
     pub fn pump_due_timers(&mut self) -> usize {
+        let ws_drained: Vec<WsEvent> = if let Ok(st) = self.shared.lock()
+            && let Ok(mut q) = st.ws_events.lock()
+        {
+            q.drain(..).collect()
+        } else {
+            Vec::new()
+        };
+        let ws_count = ws_drained.len();
+        for ev in ws_drained {
+            let code = match ev {
+                WsEvent::Open { id } => {
+                    format!("if (globalThis.__borgor_ws_dispatch) globalThis.__borgor_ws_dispatch({id}, 'open', '', 0);")
+                }
+                WsEvent::Message { id, text } => {
+                    format!("if (globalThis.__borgor_ws_dispatch) globalThis.__borgor_ws_dispatch({id}, 'message', {}, 0);", js_quote(&text))
+                }
+                WsEvent::Error { id, message } => {
+                    format!("if (globalThis.__borgor_ws_dispatch) globalThis.__borgor_ws_dispatch({id}, 'error', {}, 0);", js_quote(&message))
+                }
+                WsEvent::Close { id, code, reason } => {
+                    format!("if (globalThis.__borgor_ws_dispatch) globalThis.__borgor_ws_dispatch({id}, 'close', {}, {code});", js_quote(&reason))
+                }
+            };
+            let _ = self.evaluate(&code, "borgor://ws.js");
+        }
+
         let now = Instant::now();
         let mut due_codes = Vec::new();
         if let Ok(mut st) = self.shared.lock() {
@@ -631,7 +626,7 @@ impl JsSession {
             }
             st.timers = remaining;
         }
-        let count = due_codes.len();
+        let count = due_codes.len() + ws_count;
         for code in due_codes {
             let _ = self.evaluate(&code, "borgor://timer.js");
         }
@@ -950,6 +945,13 @@ unsafe extern "C" fn native_set_text(raw_cx: *mut RawJSContext, argc: u32, vp: *
         with_active_state(|st| {
             st.doc.set_text_content(NodeId(id as usize), &text);
             st.dom_dirty = true;
+            st.mutation_queue.push(MutationEventRecord {
+                kind: "characterData".to_string(),
+                target: id as usize,
+                attribute_name: None,
+                added_nodes: Vec::new(),
+                removed_nodes: Vec::new(),
+            });
         });
     }
     args.rval().set(UndefinedValue());
@@ -965,9 +967,50 @@ unsafe extern "C" fn native_set_html(raw_cx: *mut RawJSContext, argc: u32, vp: *
         with_active_state(|st| {
             st.doc.set_inner_html(NodeId(id as usize), &html);
             st.dom_dirty = true;
+            st.mutation_queue.push(MutationEventRecord {
+                kind: "childList".to_string(),
+                target: id as usize,
+                attribute_name: None,
+                added_nodes: Vec::new(),
+                removed_nodes: Vec::new(),
+            });
         });
     }
     args.rval().set(UndefinedValue());
+    true
+}
+
+unsafe extern "C" fn native_get_inner_html(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let html = if id >= 0 {
+        with_active_state(|st| st.doc.inner_html(NodeId(id as usize))).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    unsafe { set_return_str(&mut cx, &args, &html) };
+    true
+}
+
+unsafe extern "C" fn native_get_outer_html(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let html = if id >= 0 {
+        with_active_state(|st| st.doc.outer_html(NodeId(id as usize))).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    unsafe { set_return_str(&mut cx, &args, &html) };
     true
 }
 
@@ -1005,6 +1048,13 @@ unsafe extern "C" fn native_set_attr(raw_cx: *mut RawJSContext, argc: u32, vp: *
         with_active_state(|st| {
             st.doc.set_attr(NodeId(id as usize), &name, &val);
             st.dom_dirty = true;
+            st.mutation_queue.push(MutationEventRecord {
+                kind: "attributes".to_string(),
+                target: id as usize,
+                attribute_name: Some(name),
+                added_nodes: Vec::new(),
+                removed_nodes: Vec::new(),
+            });
         });
     }
     args.rval().set(UndefinedValue());
@@ -1022,10 +1072,48 @@ unsafe extern "C" fn native_remove_attr(raw_cx: *mut RawJSContext, argc: u32, vp
                 el.remove_attr(&name);
                 st.doc.dirty_generation += 1;
                 st.dom_dirty = true;
+                st.mutation_queue.push(MutationEventRecord {
+                    kind: "attributes".to_string(),
+                    target: id as usize,
+                    attribute_name: Some(name),
+                    added_nodes: Vec::new(),
+                    removed_nodes: Vec::new(),
+                });
             }
         });
     }
     args.rval().set(UndefinedValue());
+    true
+}
+
+unsafe extern "C" fn native_list_attrs(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let json = if id >= 0 {
+        with_active_state(|st| {
+            let pairs: Vec<(String, String)> = st
+                .doc
+                .node(NodeId(id as usize))
+                .as_element()
+                .map(|e| {
+                    e.attrs
+                        .iter()
+                        .map(|a| (a.name.clone(), a.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".to_string())
+        })
+        .unwrap_or_else(|| "[]".to_string())
+    } else {
+        "[]".to_string()
+    };
+    unsafe { set_return_str(&mut cx, &args, &json) };
     true
 }
 
@@ -1105,9 +1193,71 @@ unsafe extern "C" fn native_append_child(
             st.doc
                 .append_child(NodeId(parent as usize), NodeId(child as usize));
             st.dom_dirty = true;
+            st.mutation_queue.push(MutationEventRecord {
+                kind: "childList".to_string(),
+                target: parent as usize,
+                attribute_name: None,
+                added_nodes: vec![child as usize],
+                removed_nodes: Vec::new(),
+            });
         });
     }
     args.rval().set(UndefinedValue());
+    true
+}
+
+unsafe extern "C" fn native_insert_before(
+    _raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let parent = unsafe { arg_i32(&args, 0) };
+    let new_child = unsafe { arg_i32(&args, 1) };
+    let ref_child = unsafe { arg_i32(&args, 2) };
+    if parent >= 0 && new_child >= 0 {
+        let rc = if ref_child >= 0 {
+            Some(NodeId(ref_child as usize))
+        } else {
+            None
+        };
+        with_active_state(|st| {
+            st.doc
+                .insert_before(NodeId(parent as usize), NodeId(new_child as usize), rc);
+            st.dom_dirty = true;
+            st.mutation_queue.push(MutationEventRecord {
+                kind: "childList".to_string(),
+                target: parent as usize,
+                attribute_name: None,
+                added_nodes: vec![new_child as usize],
+                removed_nodes: Vec::new(),
+            });
+        });
+    }
+    args.rval().set(UndefinedValue());
+    true
+}
+
+unsafe extern "C" fn native_clone_node(
+    _raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let deep = if args.argc_ >= 2 {
+        let v = *args.get(1);
+        v.is_boolean() && v.to_boolean()
+    } else {
+        false
+    };
+    let cloned = if id >= 0 {
+        with_active_state(|st| st.doc.clone_node(NodeId(id as usize), deep).0 as i32)
+            .unwrap_or(-1)
+    } else {
+        -1
+    };
+    args.rval().set(Int32Value(cloned));
     true
 }
 
@@ -1124,6 +1274,13 @@ unsafe extern "C" fn native_remove_child(
             st.doc
                 .remove_child(NodeId(parent as usize), NodeId(child as usize));
             st.dom_dirty = true;
+            st.mutation_queue.push(MutationEventRecord {
+                kind: "childList".to_string(),
+                target: parent as usize,
+                attribute_name: None,
+                added_nodes: Vec::new(),
+                removed_nodes: vec![child as usize],
+            });
         });
     }
     args.rval().set(UndefinedValue());
@@ -1143,7 +1300,459 @@ unsafe extern "C" fn native_remove_self(
             if let Some(pid) = st.doc.find_parent(nid) {
                 st.doc.remove_child(pid, nid);
                 st.dom_dirty = true;
+                st.mutation_queue.push(MutationEventRecord {
+                    kind: "childList".to_string(),
+                    target: pid.0,
+                    attribute_name: None,
+                    added_nodes: Vec::new(),
+                    removed_nodes: vec![nid.0],
+                });
             }
+        });
+    }
+    args.rval().set(UndefinedValue());
+    true
+}
+
+unsafe extern "C" fn native_parent_node(
+    _raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let pid = if id >= 0 {
+        with_active_state(|st| st.doc.find_parent(NodeId(id as usize)).map(|p| p.0 as i32))
+            .flatten()
+            .unwrap_or(-1)
+    } else {
+        -1
+    };
+    args.rval().set(Int32Value(pid));
+    true
+}
+
+unsafe extern "C" fn native_children(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let joined = if id >= 0 {
+        with_active_state(|st| {
+            st.doc
+                .node(NodeId(id as usize))
+                .children
+                .iter()
+                .map(|c| c.0.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    unsafe { set_return_str(&mut cx, &args, &joined) };
+    true
+}
+
+unsafe extern "C" fn native_sibling(
+    _raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let dir = unsafe { arg_i32(&args, 1) };
+    let sid = if id >= 0 {
+        with_active_state(|st| {
+            let nid = NodeId(id as usize);
+            if dir < 0 {
+                st.doc.prev_sibling(nid)
+            } else {
+                st.doc.next_sibling(nid)
+            }
+            .map(|n| n.0 as i32)
+        })
+        .flatten()
+        .unwrap_or(-1)
+    } else {
+        -1
+    };
+    args.rval().set(Int32Value(sid));
+    true
+}
+
+unsafe extern "C" fn native_node_info(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let json = if id >= 0 {
+        with_active_state(|st| {
+            match &st.doc.node(NodeId(id as usize)).kind {
+                NodeKind::Element(el) => serde_json::json!({
+                    "nodeType": 1,
+                    "nodeName": el.tag_name.to_ascii_uppercase(),
+                    "tagName": el.tag_name.to_ascii_uppercase(),
+                }),
+                NodeKind::Text(_) => serde_json::json!({
+                    "nodeType": 3,
+                    "nodeName": "#text",
+                    "tagName": "",
+                }),
+                NodeKind::Comment(_) => serde_json::json!({
+                    "nodeType": 8,
+                    "nodeName": "#comment",
+                    "tagName": "",
+                }),
+                NodeKind::Document => serde_json::json!({
+                    "nodeType": 9,
+                    "nodeName": "#document",
+                    "tagName": "",
+                }),
+                NodeKind::Doctype { .. } => serde_json::json!({
+                    "nodeType": 10,
+                    "nodeName": "html",
+                    "tagName": "",
+                }),
+            }
+            .to_string()
+        })
+        .unwrap_or_else(|| r#"{"nodeType":1,"nodeName":"","tagName":""}"#.to_string())
+    } else {
+        r#"{"nodeType":1,"nodeName":"","tagName":""}"#.to_string()
+    };
+    unsafe { set_return_str(&mut cx, &args, &json) };
+    true
+}
+
+unsafe extern "C" fn native_ancestor_chain(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let joined = if id >= 0 {
+        with_active_state(|st| {
+            st.doc
+                .ancestor_chain(NodeId(id as usize))
+                .into_iter()
+                .map(|n| n.0.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    unsafe { set_return_str(&mut cx, &args, &joined) };
+    true
+}
+
+unsafe extern "C" fn native_layout_rect(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let json = if id >= 0 {
+        with_active_state(|st| {
+            let m = st
+                .layout_metrics
+                .get(&NodeId(id as usize))
+                .copied()
+                .unwrap_or_default();
+            let rx = m.x - st.scroll_x;
+            let ry = m.y - st.scroll_y;
+            serde_json::json!({
+                "x": rx,
+                "y": ry,
+                "left": rx,
+                "top": ry,
+                "right": rx + m.width,
+                "bottom": ry + m.height,
+                "width": m.width,
+                "height": m.height,
+            })
+            .to_string()
+        })
+        .unwrap_or_else(|| r#"{"x":0,"y":0,"left":0,"top":0,"right":0,"bottom":0,"width":0,"height":0}"#.to_string())
+    } else {
+        r#"{"x":0,"y":0,"left":0,"top":0,"right":0,"bottom":0,"width":0,"height":0}"#.to_string()
+    };
+    unsafe { set_return_str(&mut cx, &args, &json) };
+    true
+}
+
+unsafe extern "C" fn native_open_popup(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let target = unsafe { arg_string(&mut cx, &args, 0) };
+    with_active_state(|st| {
+        st.pending_popups.push(target);
+    });
+    args.rval().set(UndefinedValue());
+    true
+}
+
+unsafe extern "C" fn native_history_url(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let url = unsafe { arg_string(&mut cx, &args, 0) };
+    with_active_state(|st| {
+        st.doc.base_url = url.clone();
+        st.pending_history_url = Some(url);
+    });
+    args.rval().set(UndefinedValue());
+    true
+}
+
+unsafe extern "C" fn native_scroll_to(
+    _raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let x = unsafe { arg_i32(&args, 0) }.max(0) as f32;
+    let y = unsafe { arg_i32(&args, 1) }.max(0) as f32;
+    with_active_state(|st| {
+        st.pending_scroll = Some((x, y));
+    });
+    args.rval().set(UndefinedValue());
+    true
+}
+
+unsafe extern "C" fn native_http_request(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let method = unsafe { arg_string(&mut cx, &args, 0) };
+    let raw_url = unsafe { arg_string(&mut cx, &args, 1) };
+    let hdr_json = unsafe { arg_string(&mut cx, &args, 2) };
+    let body_opt = if args.argc_ >= 4 && !(*args.get(3)).is_null_or_undefined() {
+        Some(unsafe { arg_string(&mut cx, &args, 3) })
+    } else {
+        None
+    };
+
+    let (cb_opt, base_url) = with_active_state(|st| (st.fetch_cb.clone(), st.doc.effective_base_url()))
+        .unwrap_or((None, "about:blank".to_string()));
+    let resolved_url = Url::parse(&base_url)
+        .ok()
+        .and_then(|b| b.join(raw_url.trim()).ok())
+        .map(|u| u.to_string())
+        .unwrap_or(raw_url);
+    let headers: Vec<(String, String)> =
+        serde_json::from_str(&hdr_json).unwrap_or_default();
+
+    let out = if let Some(cb) = cb_opt {
+        match cb(&method, &resolved_url, &headers, body_opt.as_deref()) {
+            Ok((status, final_url, resp_headers, body)) => serde_json::json!({
+                "ok_net": true,
+                "status": status,
+                "statusText": if status < 400 { "OK" } else { "Error" },
+                "url": final_url,
+                "headers": resp_headers,
+                "body": body,
+            })
+            .to_string(),
+            Err(err) => serde_json::json!({
+                "ok_net": false,
+                "error": err,
+            })
+            .to_string(),
+        }
+    } else {
+        serde_json::json!({
+            "ok_net": false,
+            "error": "No fetch handler registered",
+        })
+        .to_string()
+    };
+    unsafe { set_return_str(&mut cx, &args, &out) };
+    true
+}
+
+unsafe extern "C" fn native_canvas_op(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let op_json = unsafe { arg_string(&mut cx, &args, 1) };
+    let cw = unsafe { arg_i32(&args, 2) };
+    let ch = unsafe { arg_i32(&args, 3) };
+
+    let res_str = if id >= 0 {
+        with_active_state(|st| {
+            let nid = NodeId(id as usize);
+            let w = if cw > 0 { cw as u32 } else { 300 };
+            let h = if ch > 0 { ch as u32 } else { 150 };
+            let surf = st
+                .canvases
+                .entry(nid)
+                .or_insert_with(|| CanvasSurface::new(w, h));
+            if cw > 0 && ch > 0 && op_json.contains("\"init\"") {
+                surf.resize(w, h);
+            }
+            let out = surf.apply_op(&op_json);
+            if surf.dirty {
+                st.dom_dirty = true;
+            }
+            out
+        })
+        .flatten()
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if res_str.is_empty() {
+        args.rval().set(NullValue());
+    } else {
+        unsafe { set_return_str(&mut cx, &args, &res_str) };
+    }
+    true
+}
+
+unsafe extern "C" fn native_idb_op(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let _origin_arg = unsafe { arg_string(&mut cx, &args, 0) };
+    let op_json = unsafe { arg_string(&mut cx, &args, 1) };
+    let res = with_active_state(|st| {
+        let origin = Url::parse(&st.doc.base_url)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_else(|_| "null".to_string());
+        st.idb.execute_op(&origin, &op_json)
+    })
+    .unwrap_or_else(|| r#"{"ok":false}"#.to_string());
+    unsafe { set_return_str(&mut cx, &args, &res) };
+    true
+}
+
+unsafe extern "C" fn native_ws_connect(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let url = unsafe { arg_string(&mut cx, &args, 0) };
+    let res = with_active_state(|st| {
+        let id = st.next_ws_id;
+        st.next_ws_id += 1;
+        match WsConnection::connect(id, &url, st.ws_events.clone()) {
+            Ok(conn) => {
+                st.websockets.insert(id, conn);
+                serde_json::json!({ "ok": true, "id": id }).to_string()
+            }
+            Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+        }
+    })
+    .unwrap_or_else(|| r#"{"ok":false}"#.to_string());
+    unsafe { set_return_str(&mut cx, &args, &res) };
+    true
+}
+
+unsafe extern "C" fn native_ws_send(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let data = unsafe { arg_string(&mut cx, &args, 1) };
+    let ok = if id > 0 {
+        with_active_state(|st| {
+            st.websockets
+                .get(&(id as u32))
+                .is_some_and(|w| w.send_text(&data).is_ok())
+        })
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    args.rval().set(BooleanValue(ok));
+    true
+}
+
+unsafe extern "C" fn native_ws_close(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let code = unsafe { arg_i32(&args, 1) }.max(1000) as u16;
+    let reason = unsafe { arg_string(&mut cx, &args, 2) };
+    if id > 0 {
+        with_active_state(|st| {
+            if let Some(mut w) = st.websockets.remove(&(id as u32)) {
+                w.close(code, &reason);
+            }
+        });
+    }
+    args.rval().set(UndefinedValue());
+    true
+}
+
+unsafe extern "C" fn native_media_cmd(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let cmd = unsafe { arg_string(&mut cx, &args, 1) };
+    if id >= 0 {
+        with_active_state(|st| {
+            st.pending_media_cmds.push((NodeId(id as usize), cmd));
+        });
+    }
+    args.rval().set(UndefinedValue());
+    true
+}
+
+unsafe extern "C" fn native_submit_form(
+    _raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    if id >= 0 {
+        with_active_state(|st| {
+            st.pending_form_submit = Some(NodeId(id as usize));
         });
     }
     args.rval().set(UndefinedValue());
@@ -1178,13 +1787,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn executes_js_mutates_dom_and_verifies_navigator_webdriver_false() {
+    fn executes_js_web_apis_promises_canvas_idb_and_modules() {
         let html = r#"<!doctype html>
         <html>
           <head><title>Initial</title></head>
           <body>
-            <div id="msg">Before</div>
-            <button id="btn">Tap</button>
+            <div id="wrap">
+              <div id="msg" data-role="banner">Before</div>
+              <button id="btn">Tap</button>
+            </div>
+            <canvas id="cv" width="64" height="32"></canvas>
           </body>
         </html>"#;
         let engine = JsEngineOwner::init().expect("engine init");
@@ -1200,53 +1812,122 @@ mod tests {
         )
         .expect("js init");
 
+        js.state().lock().unwrap().fetch_cb = Some(Arc::new(|method, url, _hdrs, _body| {
+            Ok((
+                200,
+                url.to_string(),
+                vec![("content-type".to_string(), "application/json".to_string())],
+                format!(r#"{{"method":"{method}","ok":true}}"#),
+            ))
+        }));
+
         let wd = js.evaluate("String(navigator.webdriver)", "test.js").unwrap();
         assert_eq!(wd, "false");
 
         js.evaluate(
-            r#"
+            r##"
             console.log("hello from spidermonkey");
             localStorage.setItem("theme", "dark");
             document.title = "Updated Title";
             var msg = document.getElementById("msg");
             msg.textContent = "After JS";
             msg.classList.add("active");
-            var btn = document.getElementById("btn");
-            btn.addEventListener("click", function() {
-                var p = document.createElement("p");
-                p.id = "created";
-                p.textContent = "Clicked! " + localStorage.getItem("theme");
-                document.body.appendChild(p);
+            if (msg.dataset.role !== "banner") throw new Error("dataset failed");
+            msg.dataset.state = "ready";
+
+            // Capture + Bubble propagation
+            var order = [];
+            document.getElementById("wrap").addEventListener("click", function() { order.push("wrap-cap"); }, true);
+            document.getElementById("btn").addEventListener("click", function() { order.push("btn"); });
+            document.getElementById("wrap").addEventListener("click", function() { order.push("wrap-bub"); });
+            document.getElementById("btn").click();
+            if (order.join(",") !== "wrap-cap,btn,wrap-bub") throw new Error("bad phases: " + order.join(","));
+
+            // Canvas 2D
+            var ctx = document.getElementById("cv").getContext("2d");
+            ctx.fillStyle = "#ff0000";
+            ctx.fillRect(0, 0, 20, 20);
+            ctx.fillStyle = "#ffffff";
+            ctx.fillText("OK", 2, 16);
+
+            // URL + History
+            var u = new URL("https://example.com/path?a=1#h");
+            if (u.searchParams.get("a") !== "1") throw new Error("URLSearchParams failed");
+            history.pushState({ page: 2 }, "", "/spa/step2");
+
+            // Promises & fetch() & MutationObserver
+            globalThis.__asyncDone = false;
+            globalThis.__mutationsSeen = 0;
+            var mo = new MutationObserver(function(recs) { globalThis.__mutationsSeen += recs.length; });
+            mo.observe(msg);
+            msg.setAttribute("data-timer", "pending");
+
+            fetch("/api/info").then(function(r) { return r.json(); }).then(function(d) {
+                if (d.method === "GET" && d.ok) globalThis.__asyncDone = true;
             });
-            btn.click();
-            setTimeout(function() {
-                document.getElementById("msg").setAttribute("data-timer", "done");
-            }, 0);
-            "#,
+
+            // IndexedDB
+            globalThis.__idbVal = "";
+            var req = indexedDB.open("mydb", 1);
+            req.onupgradeneeded = function(e) {
+                e.target.result.createObjectStore("kv");
+            };
+            req.onsuccess = function(e) {
+                var store = e.target.result.transaction(["kv"]).objectStore("kv");
+                store.put({ hello: "world" }, "k1").onsuccess = function() {
+                    store.get("k1").onsuccess = function(ge) {
+                        globalThis.__idbVal = ge.target.result.hello;
+                    };
+                };
+            };
+            "##,
             "app.js",
         )
         .unwrap();
-        js.pump_due_timers();
+
+        // Pump microtasks & async callbacks
+        for _ in 0..4 {
+            let _ = js.evaluate("void 0", "pump.js");
+            js.pump_due_timers();
+        }
+
+        // ES Module test
+        js.evaluate_module(
+            r#"
+            import { greet } from "./lib.js";
+            globalThis.__modOut = greet("Borgor");
+            "#,
+            "https://example.com/main.js",
+            &|u| {
+                if u == "https://example.com/lib.js" {
+                    Some(r#"export function greet(name) { return "Hi " + name; }"#.to_string())
+                } else {
+                    None
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(js.evaluate("String(globalThis.__asyncDone)", "c1.js").unwrap(), "true");
+        assert_eq!(js.evaluate("globalThis.__idbVal", "c2.js").unwrap(), "world");
+        assert_eq!(js.evaluate("globalThis.__modOut", "c3.js").unwrap(), "Hi Borgor");
+        assert!(
+            js.evaluate("String(globalThis.__mutationsSeen)", "c4.js")
+                .unwrap()
+                .parse::<i32>()
+                .unwrap()
+                >= 1
+        );
 
         {
             let state = js.state();
             let guard = state.lock().unwrap();
             assert_eq!(guard.doc.title(), "Updated Title");
-            let msg_id = guard.doc.get_element_by_id("msg").unwrap();
-            assert_eq!(guard.doc.text_content(msg_id), "After JS");
-            assert_eq!(
-                guard.doc.node(msg_id).as_element().unwrap().get_attr("data-timer"),
-                Some("done")
-            );
-            assert!(guard.doc.node(msg_id).as_element().unwrap().has_class("active"));
-            let created_id = guard.doc.get_element_by_id("created").unwrap();
-            assert_eq!(guard.doc.text_content(created_id), "Clicked! dark");
-            assert!(
-                guard
-                    .console_logs
-                    .iter()
-                    .any(|e| e.message.contains("hello from spidermonkey"))
-            );
+            let cv_id = guard.doc.get_element_by_id("cv").unwrap();
+            let surf = guard.canvases.get(&cv_id).expect("canvas surface created");
+            let rgba = surf.to_rgba_straight();
+            assert!(rgba[0] > 200 && rgba[1] < 20 && rgba[3] == 255);
+            assert_eq!(guard.pending_history_url.as_deref(), Some("https://example.com/spa/step2"));
         }
         drop(js);
         drop(rt);

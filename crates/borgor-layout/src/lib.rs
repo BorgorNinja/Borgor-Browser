@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use borgor_dom::{Document, NodeId, NodeKind};
 use borgor_style::{
-    ResolvedNodeStyle, ResolvedShadow, RgbaColor, StyledDocument, TextAlignMode, TextTransformMode,
+    LinearGradientSpec, ResolvedNodeStyle, ResolvedShadow, RgbaColor, StyledDocument,
+    TextAlignMode, TextTransformMode,
 };
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight,
@@ -58,6 +59,7 @@ pub struct PositionedTextRun {
     pub color: RgbaColor,
     pub underline: bool,
     pub strikethrough: bool,
+    pub is_fixed: bool,
     pub glyphs: Vec<PositionedGlyph>,
     pub link_href: Option<String>,
 }
@@ -71,6 +73,9 @@ pub enum LayoutBoxKind {
     },
     Svg {
         source: String,
+    },
+    Canvas {
+        node_id: NodeId,
     },
     Video {
         media_node: NodeId,
@@ -99,9 +104,12 @@ pub struct LayoutBox {
     pub border_colors: [RgbaColor; 4],
     pub border_radii: [f32; 4],
     pub background: RgbaColor,
+    pub background_gradient: Option<LinearGradientSpec>,
+    pub background_image_url: Option<String>,
     pub box_shadows: Vec<ResolvedShadow>,
     pub opacity: f32,
     pub overflow_hidden: bool,
+    pub is_fixed: bool,
     pub z_index: i32,
     pub link_href: Option<String>,
     pub kind: LayoutBoxKind,
@@ -197,6 +205,10 @@ impl LayoutEngine {
         }
     }
 
+    pub fn register_font_bytes(&mut self, bytes: Vec<u8>) {
+        self.font_cx.collection.register_fonts(bytes.into(), None);
+    }
+
     pub fn compute_layout(
         &mut self,
         doc: &Document,
@@ -264,11 +276,15 @@ impl LayoutEngine {
         let mut font_map: HashMap<(u64, u32), usize> = HashMap::new();
 
         collect_layout_results(
+            doc,
             &taffy,
             taffy_root,
             0.0,
             0.0,
+            false,
             styled,
+            &mut self.font_cx,
+            &mut self.layout_cx,
             &mut font_map,
             &mut out,
         );
@@ -302,6 +318,21 @@ impl LayoutDocument {
         viewport_h: f32,
     ) -> Self {
         let mut engine = LayoutEngine::new();
+        engine.compute_layout(doc, styled, media_sizes, viewport_w, viewport_h)
+    }
+
+    pub fn build_with_fonts(
+        doc: &Document,
+        styled: &StyledDocument,
+        media_sizes: &HashMap<String, (f32, f32)>,
+        custom_fonts: &[Vec<u8>],
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Self {
+        let mut engine = LayoutEngine::new();
+        for f in custom_fonts {
+            engine.register_font_bytes(f.clone());
+        }
         engine.compute_layout(doc, styled, media_sizes, viewport_w, viewport_h)
     }
 
@@ -345,6 +376,94 @@ impl LayoutDocument {
             }
         }
         matches
+    }
+
+    /// Extract selected plain text and highlight rectangles between two document points.
+    pub fn extract_text_range(
+        &self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    ) -> (String, Vec<LayoutRect>) {
+        let ((sx, sy), (ex, ey)) = if (y1 < y0) || ((y1 - y0).abs() < 6.0 && x1 < x0) {
+            ((x1, y1), (x0, y0))
+        } else {
+            ((x0, y0), (x1, y1))
+        };
+        let mut runs: Vec<&PositionedTextRun> = self
+            .text_runs
+            .iter()
+            .filter(|r| !r.text.is_empty() && !r.glyphs.is_empty())
+            .collect();
+        runs.sort_by(|a, b| {
+            a.bounds
+                .y
+                .partial_cmp(&b.bounds.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    a.bounds
+                        .x
+                        .partial_cmp(&b.bounds.x)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+
+        let mut text_out = String::new();
+        let mut rects = Vec::new();
+        let mut prev_y: Option<f32> = None;
+
+        for run in runs {
+            let cy = run.bounds.y + run.bounds.height * 0.5;
+            if run.bounds.y + run.bounds.height < sy - 2.0 || run.bounds.y > ey + 2.0 {
+                continue;
+            }
+            let same_top = (run.bounds.y - sy).abs() < run.bounds.height * 0.6
+                || (sy >= run.bounds.y && sy <= run.bounds.y + run.bounds.height);
+            let same_bot = (run.bounds.y - ey).abs() < run.bounds.height * 0.6
+                || (ey >= run.bounds.y && ey <= run.bounds.y + run.bounds.height);
+
+            let min_x = if same_top { sx } else { f32::NEG_INFINITY };
+            let max_x = if same_bot { ex } else { f32::INFINITY };
+            if same_top && same_bot && (run.bounds.x + run.bounds.width < min_x || run.bounds.x > max_x) {
+                continue;
+            }
+            if run.bounds.x + run.bounds.width < min_x || run.bounds.x > max_x {
+                continue;
+            }
+
+            let left = run.bounds.x.max(min_x);
+            let right = (run.bounds.x + run.bounds.width).min(max_x);
+            if right <= left + 1.0 {
+                continue;
+            }
+
+            let chars: Vec<char> = run.text.chars().collect();
+            let total = chars.len().max(1) as f32;
+            let f0 = ((left - run.bounds.x) / run.bounds.width.max(1.0)).clamp(0.0, 1.0);
+            let f1 = ((right - run.bounds.x) / run.bounds.width.max(1.0)).clamp(0.0, 1.0);
+            let i0 = (f0 * total).floor() as usize;
+            let i1 = (f1 * total).ceil().min(total) as usize;
+            if i1 <= i0 {
+                continue;
+            }
+            let slice: String = chars[i0..i1].iter().collect();
+            if slice.trim().is_empty() && slice.is_empty() {
+                continue;
+            }
+            if let Some(py) = prev_y {
+                if (cy - py).abs() > run.bounds.height * 0.7 {
+                    text_out.push('\n');
+                } else if !text_out.ends_with(' ') && !slice.starts_with(' ') {
+                    text_out.push(' ');
+                }
+            }
+            prev_y = Some(cy);
+            text_out.push_str(&slice);
+            rects.push(LayoutRect::new(left, run.bounds.y, right - left, run.bounds.height));
+        }
+
+        (text_out.trim().to_string(), rects)
     }
 }
 
@@ -692,7 +811,7 @@ fn build_replaced_taffy_node(
         "canvas" => {
             let iw = parse_dim_attr("width").unwrap_or(300.0);
             let ih = parse_dim_attr("height").unwrap_or(150.0);
-            (LayoutBoxKind::Container, Some((iw, ih)), Some(iw / ih.max(1.0)))
+            (LayoutBoxKind::Canvas { node_id: el_id }, Some((iw, ih)), Some(iw / ih.max(1.0)))
         }
         "button" | "input" | "textarea" | "select" => {
             let input_type = el
@@ -1065,20 +1184,44 @@ fn measure_leaf(
     }
 }
 
+fn resolve_asset_url(doc: &Document, raw: &str) -> String {
+    url::Url::parse(&doc.effective_base_url())
+        .ok()
+        .and_then(|base| base.join(raw.trim()).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| raw.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_layout_results(
+    doc: &Document,
     taffy: &TaffyTree<LayoutNodeContext>,
     taffy_id: taffy::NodeId,
     origin_x: f32,
     origin_y: f32,
+    ancestor_fixed: bool,
     styled: &StyledDocument,
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
     font_map: &mut HashMap<(u64, u32), usize>,
     out: &mut LayoutDocument,
 ) {
     let Ok(layout) = taffy.layout(taffy_id) else {
         return;
     };
-    let abs_x = origin_x + layout.location.x;
-    let abs_y = origin_y + layout.location.y;
+    let mut abs_x = origin_x + layout.location.x;
+    let mut abs_y = origin_y + layout.location.y;
+    let mut is_fixed = ancestor_fixed;
+
+    if let Some(LayoutNodeContext::Element { dom_id, .. }) = taffy.get_node_context(taffy_id)
+        && let Some(nstyle) = styled.get(*dom_id)
+    {
+        is_fixed |= nstyle.is_fixed();
+        let (tx, ty) = nstyle.transform_translate(layout.size.width, layout.size.height);
+        abs_x += tx;
+        abs_y += ty;
+    }
+
     let rect = LayoutRect::new(abs_x, abs_y, layout.size.width, layout.size.height);
 
     if let Some(ctx) = taffy.get_node_context(taffy_id) {
@@ -1116,6 +1259,9 @@ fn collect_layout_results(
                             interactive_tag,
                         });
                     }
+                    let bg_image_url = nstyle
+                        .background_image_url()
+                        .map(|raw| resolve_asset_url(doc, &raw));
                     out.boxes.push(LayoutBox {
                         node_id: *dom_id,
                         rect,
@@ -1124,13 +1270,142 @@ fn collect_layout_results(
                         border_colors: nstyle.border_colors(),
                         border_radii: nstyle.border_radii(layout.size.width, layout.size.height),
                         background: nstyle.background_color(),
+                        background_gradient: nstyle.background_linear_gradient(),
+                        background_image_url: bg_image_url,
                         box_shadows: nstyle.box_shadows(),
                         opacity: nstyle.opacity(),
                         overflow_hidden: nstyle.overflow_hidden(),
+                        is_fixed,
                         z_index: nstyle.z_index(),
                         link_href: link_href.clone(),
                         kind: kind.clone(),
                     });
+
+                    // Emit shaped glyph runs for FormControl labels, inputs, placeholders, and selects
+                    if let LayoutBoxKind::FormControl {
+                        tag,
+                        input_type,
+                        value,
+                        placeholder,
+                        ..
+                    } = kind
+                    {
+                        let is_check =
+                            tag == "input" && (input_type == "checkbox" || input_type == "radio" || input_type == "hidden");
+                        if !is_check && layout.size.width > 8.0 && layout.size.height > 8.0 {
+                            let is_button = tag == "button"
+                                || (tag == "input"
+                                    && matches!(input_type.as_str(), "submit" | "button" | "reset"));
+                            let (display_text, is_placeholder) = if !value.is_empty() {
+                                let txt = if tag == "input" && input_type == "password" {
+                                    "\u{2022}".repeat(value.chars().count())
+                                } else if tag == "select" {
+                                    format!("{value} \u{25BE}")
+                                } else {
+                                    value.clone()
+                                };
+                                (txt, false)
+                            } else if is_button {
+                                ("Submit".to_string(), false)
+                            } else if !placeholder.is_empty() {
+                                (placeholder.clone(), true)
+                            } else {
+                                (String::new(), false)
+                            };
+
+                            if !display_text.is_empty() {
+                                let font_size = nstyle.font_size_px().clamp(11.0, 24.0);
+                                let mut fg = nstyle.color();
+                                if fg.is_transparent() {
+                                    fg = RgbaColor::from_rgba(232, 236, 244, 255);
+                                }
+                                if is_placeholder {
+                                    fg.a = ((fg.a as f32) * 0.58).round() as u8;
+                                }
+                                let brush = TextBrush {
+                                    color: fg,
+                                    underline: false,
+                                    strikethrough: false,
+                                    span_index: 0,
+                                };
+                                let mut bld = layout_cx.ranged_builder(font_cx, &display_text, 1.0, false);
+                                bld.push_default(StyleProperty::FontSize(font_size));
+                                bld.push_default(StyleProperty::Brush(brush));
+                                let mut ctrl_layout = bld.build(&display_text);
+                                let max_w = (layout.size.width - 12.0).max(8.0);
+                                ctrl_layout.break_all_lines(Some(max_w));
+                                ctrl_layout.align(
+                                    if is_button { Alignment::Center } else { Alignment::Start },
+                                    AlignmentOptions::default(),
+                                );
+
+                                let total_h = ctrl_layout.height().max(font_size);
+                                let start_y = if tag == "textarea" {
+                                    abs_y + 6.0
+                                } else {
+                                    abs_y + ((layout.size.height - total_h) * 0.5).max(2.0)
+                                };
+                                let start_x = abs_x + 6.0;
+
+                                for line in ctrl_layout.lines() {
+                                    let metrics = line.metrics();
+                                    let line_h = (metrics.ascent + metrics.descent + metrics.leading).max(12.0);
+                                    let baseline_y = start_y + metrics.baseline;
+                                    let line_range = line.text_range();
+                                    let slice = display_text.get(line_range).unwrap_or("");
+                                    for item in line.items() {
+                                        if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                                            let run = glyph_run.run();
+                                            let font = run.font();
+                                            let blob_id = font.data.id();
+                                            let font_idx = font.index;
+                                            let font_asset_idx = *font_map
+                                                .entry((blob_id, font_idx))
+                                                .or_insert_with(|| {
+                                                    let idx = out.fonts.len();
+                                                    let bytes: Arc<[u8]> = Arc::from(font.data.as_ref());
+                                                    out.fonts.push(FontAsset {
+                                                        blob_id,
+                                                        index: font_idx,
+                                                        bytes,
+                                                    });
+                                                    idx
+                                                });
+                                            let glyphs: Vec<PositionedGlyph> = glyph_run
+                                                .positioned_glyphs()
+                                                .map(|g| PositionedGlyph {
+                                                    glyph_id: g.id,
+                                                    x: start_x + g.x,
+                                                    y: start_y + g.y,
+                                                    advance: g.advance,
+                                                })
+                                                .collect();
+                                            let run_rect = LayoutRect::new(
+                                                start_x + glyph_run.offset(),
+                                                baseline_y - metrics.ascent,
+                                                glyph_run.advance().max(1.0),
+                                                line_h,
+                                            );
+                                            out.text_runs.push(PositionedTextRun {
+                                                node_id: *dom_id,
+                                                text: slice.to_string(),
+                                                bounds: run_rect,
+                                                baseline_y,
+                                                font_asset_idx,
+                                                font_size: run.font_size(),
+                                                color: fg,
+                                                underline: false,
+                                                strikethrough: false,
+                                                is_fixed,
+                                                glyphs,
+                                                link_href: link_href.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             LayoutNodeContext::InlineText(para) => {
@@ -1212,6 +1487,7 @@ fn collect_layout_results(
                                     color: brush.color,
                                     underline: brush.underline,
                                     strikethrough: brush.strikethrough,
+                                    is_fixed,
                                     glyphs,
                                     link_href,
                                 });
@@ -1225,7 +1501,19 @@ fn collect_layout_results(
 
     if let Ok(children) = taffy.children(taffy_id) {
         for cid in children {
-            collect_layout_results(taffy, cid, abs_x, abs_y, styled, font_map, out);
+            collect_layout_results(
+                doc,
+                taffy,
+                cid,
+                abs_x,
+                abs_y,
+                is_fixed,
+                styled,
+                font_cx,
+                layout_cx,
+                font_map,
+                out,
+            );
         }
     }
 }
@@ -1396,5 +1684,21 @@ mod tests {
 
         let matches = layout.find_text_matches("Click");
         assert!(!matches.is_empty());
+
+        let action_run = layout
+            .text_runs
+            .iter()
+            .find(|r| r.text.contains("Action"))
+            .expect("button form control label produces a shaped text run");
+        assert!(!action_run.glyphs.is_empty());
+
+        let (selected, rects) = layout.extract_text_range(
+            link_run.bounds.x - 1.0,
+            link_run.bounds.y + 1.0,
+            link_run.bounds.x + link_run.bounds.width + 1.0,
+            link_run.bounds.y + link_run.bounds.height - 1.0,
+        );
+        assert!(selected.contains("Click Here"), "selected={selected:?}");
+        assert!(!rects.is_empty());
     }
 }

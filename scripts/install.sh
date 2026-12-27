@@ -33,6 +33,10 @@ ICON_DIR="${PREFIX}/share/icons/hicolor/scalable/apps"
 
 mkdir -p "${BIN_DIR}" "${APP_DIR}" "${ICON_DIR}"
 install -m 0755 "${BIN_SRC}" "${BIN_DIR}/borgor-browser"
+if [[ -d "${SCRIPT_DIR}/gstreamer-1.0" ]]; then
+  rm -rf "${BIN_DIR}/gstreamer-1.0"
+  cp -a "${SCRIPT_DIR}/gstreamer-1.0" "${BIN_DIR}/gstreamer-1.0"
+fi
 install -m 0644 "${DESKTOP_SRC}" "${APP_DIR}/borgor-browser.desktop"
 install -m 0644 "${ICON_SRC}" "${ICON_DIR}/borgor-browser.svg"
 

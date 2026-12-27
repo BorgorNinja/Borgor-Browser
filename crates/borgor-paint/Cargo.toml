@@ -12,5 +12,7 @@ gleam = "0.15"
 glow = "0.17"
 image = "0.25.10"
 resvg = "0.51.0"
+skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
+tiny-skia = "0.12.0"
 webrender = "0.70.1"
 webrender_api = "0.70.0"

@@ -247,6 +247,113 @@ impl Document {
         self.dirty_generation += 1;
     }
 
+    pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
+        if let Some(old_parent) = self.nodes[new_child.0].parent {
+            self.nodes[old_parent.0].children.retain(|&c| c != new_child);
+        }
+        self.nodes[new_child.0].parent = Some(parent);
+        let children = &mut self.nodes[parent.0].children;
+        children.retain(|&c| c != new_child);
+        if let Some(rc) = ref_child
+            && let Some(pos) = children.iter().position(|&c| c == rc)
+        {
+            children.insert(pos, new_child);
+        } else {
+            children.push(new_child);
+        }
+        self.dirty_generation += 1;
+    }
+
+    pub fn clone_node(&mut self, node: NodeId, deep: bool) -> NodeId {
+        let kind = self.nodes[node.0].kind.clone();
+        let cloned = self.alloc_node(kind);
+        if deep {
+            let kids = self.nodes[node.0].children.clone();
+            for kid in kids {
+                let ck = self.clone_node(kid, true);
+                self.append_child(cloned, ck);
+            }
+        }
+        self.dirty_generation += 1;
+        cloned
+    }
+
+    pub fn outer_html(&self, node: NodeId) -> String {
+        let mut out = String::new();
+        self.serialize_node_html(node, &mut out);
+        out
+    }
+
+    pub fn inner_html(&self, node: NodeId) -> String {
+        let mut out = String::new();
+        for &cid in &self.nodes[node.0].children {
+            self.serialize_node_html(cid, &mut out);
+        }
+        out
+    }
+
+    fn serialize_node_html(&self, node: NodeId, out: &mut String) {
+        match &self.nodes[node.0].kind {
+            NodeKind::Document => {
+                for &cid in &self.nodes[node.0].children {
+                    self.serialize_node_html(cid, out);
+                }
+            }
+            NodeKind::Doctype { name } => {
+                out.push_str("<!DOCTYPE ");
+                out.push_str(name);
+                out.push('>');
+            }
+            NodeKind::Comment(c) => {
+                out.push_str("<!--");
+                out.push_str(c);
+                out.push_str("-->");
+            }
+            NodeKind::Text(t) => {
+                for ch in t.chars() {
+                    match ch {
+                        '&' => out.push_str("&amp;"),
+                        '<' => out.push_str("&lt;"),
+                        '>' => out.push_str("&gt;"),
+                        _ => out.push(ch),
+                    }
+                }
+            }
+            NodeKind::Element(el) => {
+                out.push('<');
+                out.push_str(&el.tag_name);
+                for a in &el.attrs {
+                    out.push(' ');
+                    out.push_str(&a.name);
+                    out.push_str("=\"");
+                    for ch in a.value.chars() {
+                        match ch {
+                            '&' => out.push_str("&amp;"),
+                            '"' => out.push_str("&quot;"),
+                            '<' => out.push_str("&lt;"),
+                            _ => out.push(ch),
+                        }
+                    }
+                    out.push('"');
+                }
+                out.push('>');
+                let void_tag = matches!(
+                    el.tag_name.as_str(),
+                    "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
+                        | "link" | "meta" | "param" | "source" | "track" | "wbr"
+                );
+                if !void_tag {
+                    for &cid in &self.nodes[node.0].children {
+                        self.serialize_node_html(cid, out);
+                    }
+                    out.push_str("</");
+                    out.push_str(&el.tag_name);
+                    out.push('>');
+                }
+            }
+        }
+    }
+
     pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
         let children: Vec<NodeId> = self.nodes[node.0].children.clone();
         for c in children {
@@ -589,6 +696,149 @@ impl Document {
         let idx = children.iter().position(|&c| c == node)?;
         children.get(idx + 1).copied()
     }
+
+    pub fn ancestor_chain(&self, mut node: NodeId) -> Vec<NodeId> {
+        let mut chain = Vec::new();
+        loop {
+            chain.push(node);
+            if let Some(p) = self.nodes.get(node.0).and_then(|n| n.parent) {
+                node = p;
+            } else {
+                break;
+            }
+        }
+        chain.reverse();
+        chain
+    }
+
+    pub fn collect_focusable_nodes(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        self.walk_preorder(self.root, &mut |id| {
+            let Some(el) = self.nodes[id.0].as_element() else {
+                return;
+            };
+            if el.get_attr("disabled").is_some() {
+                return;
+            }
+            let is_hidden_input = el.tag_name == "input"
+                && el
+                    .get_attr("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden"));
+            let focusable = matches!(
+                el.tag_name.as_str(),
+                "input" | "textarea" | "select" | "button"
+            ) && !is_hidden_input
+                || (el.tag_name == "a" && el.get_attr("href").is_some())
+                || el.get_attr("tabindex").is_some_and(|t| t.trim() != "-1");
+            if focusable {
+                out.push(id);
+            }
+        });
+        out
+    }
+
+    pub fn select_options(&self, select_id: NodeId) -> Vec<(String, String)> {
+        let mut opts = Vec::new();
+        let Some(el) = self.nodes.get(select_id.0).and_then(|n| n.as_element()) else {
+            return opts;
+        };
+        if el.tag_name != "select" {
+            return opts;
+        }
+        for &cid in &self.nodes[select_id.0].children {
+            if let Some(opt_el) = self.nodes[cid.0].as_element()
+                && opt_el.tag_name == "option"
+            {
+                let label = self.text_content(cid).trim().to_string();
+                let val = opt_el
+                    .get_attr("value")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| label.clone());
+                opts.push((val, label));
+            }
+        }
+        opts
+    }
+
+    /// Collect closest enclosing `<form>` fields and serialize into `(method, url, body)`.
+    pub fn serialize_form_submission(&self, trigger_id: NodeId) -> Option<(String, String, String)> {
+        let mut cur = Some(trigger_id);
+        let mut form_id = None;
+        while let Some(nid) = cur {
+            if let Some(el) = self.nodes[nid.0].as_element()
+                && el.tag_name == "form"
+            {
+                form_id = Some(nid);
+                break;
+            }
+            cur = self.nodes[nid.0].parent;
+        }
+        let form_id = form_id?;
+        let form_el = self.nodes[form_id.0].as_element()?;
+        let method = form_el
+            .get_attr("method")
+            .unwrap_or("get")
+            .trim()
+            .to_ascii_uppercase();
+        let action_raw = form_el.get_attr("action").unwrap_or("").trim();
+        let base = self.effective_base_url();
+        let action_url = if action_raw.is_empty() {
+            base
+        } else {
+            url::Url::parse(&base)
+                .ok()
+                .and_then(|b| b.join(action_raw).ok())
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| action_raw.to_string())
+        };
+
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        self.walk_preorder(form_id, &mut |nid| {
+            let Some(el) = self.nodes[nid.0].as_element() else {
+                return;
+            };
+            if el.get_attr("disabled").is_some() {
+                return;
+            }
+            let Some(name) = el.get_attr("name").filter(|n| !n.is_empty()) else {
+                return;
+            };
+            match el.tag_name.as_str() {
+                "input" => {
+                    let ty = el.get_attr("type").unwrap_or("text").to_ascii_lowercase();
+                    if matches!(ty.as_str(), "submit" | "button" | "reset") && nid != trigger_id {
+                        return;
+                    }
+                    if (ty == "checkbox" || ty == "radio") && !self.form_checked(nid) {
+                        return;
+                    }
+                    pairs.push((name.to_string(), self.form_value(nid)));
+                }
+                "textarea" | "select" => {
+                    pairs.push((name.to_string(), self.form_value(nid)));
+                }
+                "button" if nid == trigger_id => {
+                    let v = self.form_value(nid);
+                    pairs.push((name.to_string(), v));
+                }
+                _ => {}
+            }
+        });
+
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in &pairs {
+            serializer.append_pair(k, v);
+        }
+        let encoded = serializer.finish();
+
+        if method == "POST" {
+            Some(("POST".to_string(), action_url, encoded))
+        } else {
+            let mut u = url::Url::parse(&action_url).ok()?;
+            u.set_query(if encoded.is_empty() { None } else { Some(&encoded) });
+            Some(("GET".to_string(), u.to_string(), String::new()))
+        }
+    }
 }
 
 struct DomTreeSink {
@@ -845,5 +1095,32 @@ mod tests {
         let (styles, _) = doc.collect_stylesheets();
         assert_eq!(styles.len(), 1);
         assert_eq!(doc.collect_image_urls(), vec!["https://example.com/logo.png"]);
+    }
+
+    #[test]
+    fn supports_dom_mutation_serialization_and_forms() {
+        let html = r#"<html><body>
+          <form id="f" action="/submit" method="POST">
+            <input name="user" value="alice">
+            <input type="checkbox" name="agree" value="yes" checked>
+            <button id="go" type="submit" name="btn" value="1">Send</button>
+          </form>
+        </body></html>"#;
+        let mut doc = Document::parse_html(html, "https://example.com/app");
+        let go = doc.get_element_by_id("go").unwrap();
+        let (method, url, body) = doc.serialize_form_submission(go).expect("form serialized");
+        assert_eq!(method, "POST");
+        assert_eq!(url, "https://example.com/submit");
+        assert!(body.contains("user=alice"));
+        assert!(body.contains("agree=yes"));
+        assert!(body.contains("btn=1"));
+
+        let f = doc.get_element_by_id("f").unwrap();
+        let span = doc.create_element("span", "");
+        doc.set_text_content(span, "cloned");
+        let span2 = doc.clone_node(span, true);
+        doc.insert_before(f, span2, Some(go));
+        assert!(doc.outer_html(f).contains("<span>cloned</span>"));
+        assert!(doc.ancestor_chain(go).len() >= 4);
     }
 }

@@ -13,6 +13,7 @@ pub struct LaunchOptions {
     pub software_render_override: Option<bool>,
     pub ephemeral_profile: bool,
     pub headless_check: bool,
+    pub sandbox: bool,
     pub data_dir: Option<PathBuf>,
     pub bookmarks_file: PathBuf,
     pub settings_file: PathBuf,
@@ -27,6 +28,7 @@ impl Default for LaunchOptions {
             software_render_override: None,
             ephemeral_profile: false,
             headless_check: false,
+            sandbox: false,
             data_dir: Some(default_profile_dir()),
             bookmarks_file: default_bookmarks_path(),
             settings_file: default_settings_path(),
@@ -58,6 +60,7 @@ where
             "--light" => opts.dark_mode_override = Some(false),
             "--software-render" => opts.software_render_override = Some(true),
             "--headless-check" => opts.headless_check = true,
+            "--sandbox-worker" => opts.sandbox = true,
             "--ephemeral" => {
                 opts.ephemeral_profile = true;
                 opts.data_dir = None;
@@ -118,6 +121,7 @@ pub fn print_usage() {
            --settings <PATH>    Settings JSON file path\n\
            --history <PATH>     History JSON file path\n\
            --headless-check     Verify engine boot & quit cleanly\n\
+           --sandbox-worker     Run isolated stdio engine worker process\n\
            -h, --help           Print help\n"
     );
 }

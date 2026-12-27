@@ -104,6 +104,7 @@ pub struct BorgorBrowserApp {
     last_rendered_size: (u32, u32),
     last_viewport_px: Option<(u32, u32)>,
     last_pointer_pos: Option<(f32, f32)>,
+    drag_select_start: Option<(f32, f32)>,
     headless_ready_frames: u8,
 }
 
@@ -213,6 +214,7 @@ impl BorgorBrowserApp {
             last_rendered_size: (0, 0),
             last_viewport_px: None,
             last_pointer_pos: None,
+            drag_select_start: None,
             headless_ready_frames: 0,
         };
 
@@ -238,7 +240,10 @@ impl BorgorBrowserApp {
             do_not_track: self.settings.do_not_track,
             https_only: self.settings.https_only_mode,
             block_trackers: self.settings.tracking_protection,
+            javascript_enabled: self.settings.javascript_enabled,
+            block_popups: self.settings.block_popups,
             download_dir: self.settings.download_dir.clone(),
+            data_dir: self.options.data_dir.clone(),
             default_zoom: self.settings.default_zoom,
             start_page_url: self.start_page_url.clone(),
         }
@@ -671,6 +676,22 @@ impl BorgorBrowserApp {
                 self.devtools_open = true;
                 self.devtools_tab = DevToolsTab::Source;
             }
+            "save_page" => {
+                let path = self.settings.download_dir.join("borgor_saved_page.html");
+                self.send_cmd(EngineCommand::SavePage(path));
+            }
+            "print_page" => {
+                let path = self.settings.download_dir.join("borgor_printable_page.html");
+                self.send_cmd(EngineCommand::PrintToFile(path));
+            }
+            "copy_selection" => {
+                if let Some(snap) = &self.snapshot
+                    && !snap.selected_text.is_empty()
+                {
+                    ctx.copy_text(snap.selected_text.clone());
+                    self.engine_status = "Copied selected text".to_string();
+                }
+            }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             _ => {}
         }
@@ -678,6 +699,7 @@ impl BorgorBrowserApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let mut actions: Vec<&'static str> = Vec::new();
+        let egui_wants_kb = ctx.egui_wants_keyboard_input();
         ctx.input_mut(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.mac_cmd;
             let shift = i.modifiers.shift;
@@ -811,6 +833,15 @@ impl BorgorBrowserApp {
             }
             if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::U) {
                 actions.push("view_source");
+            }
+            if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::S) {
+                actions.push("save_page");
+            }
+            if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::P) {
+                actions.push("print_page");
+            }
+            if !egui_wants_kb && ctrl && i.consume_key(egui::Modifiers::CTRL, Key::C) {
+                actions.push("copy_selection");
             }
             if ctrl && i.consume_key(egui::Modifiers::CTRL, Key::Q) {
                 actions.push("quit");
@@ -1503,7 +1534,7 @@ impl BorgorBrowserApp {
                         let label = if res.total == 0 {
                             "No matches".to_string()
                         } else {
-                            format!("{}/{}", res.current + 1, res.total)
+                            format!("{}/{}", res.current, res.total)
                         };
                         ui.label(RichText::new(label).size(11.5).color(p.muted_text));
                     }
@@ -2520,10 +2551,12 @@ impl BorgorBrowserApp {
                             &snap.images,
                             &snap.svg_cache,
                             &snap.video_frames,
+                            &snap.canvas_frames,
                             snap.scroll_x,
                             snap.scroll_y,
                             &snap.find_matches,
                             snap.active_find_index,
+                            &snap.selection_rects,
                         );
                         self.last_rendered_gen = snap.generation;
                         self.last_rendered_size = (pw, ph);
@@ -2545,12 +2578,14 @@ impl BorgorBrowserApp {
                             &snap.images,
                             &snap.svg_cache,
                             &snap.video_frames,
+                            &snap.canvas_frames,
                             snap.scroll_x,
                             snap.scroll_y,
                             pw,
                             ph,
                             &snap.find_matches,
                             snap.active_find_index,
+                            &snap.selection_rects,
                         );
                         let img = ColorImage::from_rgba_unmultiplied([pw as usize, ph as usize], &rgba);
                         match &mut self.sw_texture {
@@ -2580,10 +2615,12 @@ impl BorgorBrowserApp {
                 let resp = ui.interact(
                     rect,
                     ui.scope_id().with("borgor_page_viewport"),
-                    egui::Sense::click(),
+                    egui::Sense::click_and_drag(),
                 );
                 if snap.hover_href.is_some() {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
+                } else if resp.dragged() {
+                    ctx.set_cursor_icon(CursorIcon::Text);
                 }
 
                 if let Some(pos) = ctx.pointer_hover_pos()
@@ -2608,7 +2645,27 @@ impl BorgorBrowserApp {
                     }
                 }
 
+                if resp.drag_started()
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    self.drag_select_start = Some((pos.x - rect.min.x, pos.y - rect.min.y));
+                }
+                if resp.dragged()
+                    && let Some((x0, y0)) = self.drag_select_start
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    let x1 = pos.x - rect.min.x;
+                    let y1 = pos.y - rect.min.y;
+                    if (x1 - x0).abs() > 3.0 || (y1 - y0).abs() > 3.0 {
+                        self.send_cmd(EngineCommand::SelectTextRange { x0, y0, x1, y1 });
+                    }
+                }
+                if resp.drag_stopped() {
+                    self.drag_select_start = None;
+                }
+
                 if resp.clicked() || resp.middle_clicked() {
+                    self.drag_select_start = None;
                     ctx.memory_mut(|m| {
                         if let Some(id) = m.focused() {
                             m.surrender_focus(id);
@@ -2634,11 +2691,17 @@ impl BorgorBrowserApp {
                     let mut backspace = false;
                     let mut enter = false;
                     let mut scroll_y = 0.0f32;
+                    let mut cycle_focus: Option<bool> = None;
                     ctx.input(|i| {
                         for ev in &i.events {
-                            if let egui::Event::Text(t) = ev {
-                                typed.push_str(t);
+                            match ev {
+                                egui::Event::Text(t) => typed.push_str(t),
+                                egui::Event::Paste(pasted) => typed.push_str(pasted),
+                                _ => {}
                             }
+                        }
+                        if i.key_pressed(Key::Tab) {
+                            cycle_focus = Some(i.modifiers.shift);
                         }
                         if i.key_pressed(Key::Backspace) {
                             backspace = true;
@@ -2659,6 +2722,9 @@ impl BorgorBrowserApp {
                             scroll_y -= 48.0;
                         }
                     });
+                    if let Some(backwards) = cycle_focus {
+                        self.send_cmd(EngineCommand::CycleFocus { backwards });
+                    }
                     if !typed.is_empty() || backspace || enter {
                         self.send_cmd(EngineCommand::KeyInput {
                             text: typed,
@@ -2672,6 +2738,24 @@ impl BorgorBrowserApp {
                             delta_y: scroll_y,
                         });
                     }
+                }
+
+                if !snap.video_frames.is_empty() {
+                    let bar_rect = Rect::from_min_size(
+                        Pos2::new(rect.max.x - 168.0, rect.min.y + 10.0),
+                        vec2(156.0, 30.0),
+                    );
+                    ui.painter().rect_filled(bar_rect, CornerRadius::same(6), p.tab_strip_bg);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+                        ui.horizontal_centered(|ui| {
+                            if ui.small_button("Play/Pause").clicked() {
+                                self.send_cmd(EngineCommand::ToggleMediaPlay);
+                            }
+                            if ui.small_button("Mute").clicked() {
+                                self.send_cmd(EngineCommand::ToggleMediaMute);
+                            }
+                        });
+                    });
                 }
 
                 if let Some(href) = &snap.hover_href {

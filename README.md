@@ -11,31 +11,36 @@ A native **Rust** desktop web browser built with `eframe`/`egui` and powered by 
 | ![Borgor Browser Start Page in Dark Mode](docs/screenshots/01-start-page-dark.png) | ![Borgor Browser Start Page and Settings in Light Mode](docs/screenshots/02-light-settings.png) |
 | *WebRender GPU-rendered Start Page, omnibox pill, vector chrome (Dark Mode)* | *Synchronized Light Mode Start Page and Settings sidebar* |
 
-### SpiderMonkey DevTools, Flexbox/SVG Rendering & GStreamer Media Codecs
+### Interactive DevTools, Showcase, GStreamer Codecs & Live Websites
 
-| Showcase Page, Find Bar & `F12` DevTools Console | `borgor://codecs` & Shields / Userscripts (`Ctrl+Shift+A`) |
+| Showcase, Find Bar (`1/1`) & `F12` DevTools Console | `borgor://codecs` & Shields / Userscripts (`Ctrl+Shift+A`) |
 |---|---|
-| ![BorgorEngine Flexbox, SVG, navigator.webdriver=false and DevTools Console](docs/screenshots/03-devtools-showcase-dark.png) | ![GStreamer Media Codecs page and Shields & Userscripts Drawer](docs/screenshots/04-codecs-userscripts-dark.png) |
-| *Stylo + Taffy Flexbox + resvg SVG + `navigator.webdriver === false` in SpiderMonkey DevTools* | *Live GStreamer codec probe (`borgor://codecs`) alongside Shields & Userscripts* |
+| ![BorgorEngine Canvas 2D, Gradient, SVG Text, Find Bar and DevTools Console](docs/screenshots/03-devtools-showcase-dark.png) | ![GStreamer Media Codecs page and Shields & Userscripts Drawer](docs/screenshots/04-codecs-userscripts-dark.png) |
+| *WebRender GPU Canvas 2D, `linear-gradient`, SVG `<text>`, Find Bar, and `navigator.webdriver === false`* | *Live GStreamer capability probe (`borgor://codecs`) with Shields & SpiderMonkey Userscripts* |
+
+| Live Hacker News Rendering (`https://news.ycombinator.com`) | Live Wikipedia Rendering (`Rust (programming language)`) |
+|---|---|
+| ![Live Hacker News rendered in Borgor Browser](docs/screenshots/05-live-hackernews.png) | ![Live Wikipedia Rust article rendered in Borgor Browser](docs/screenshots/06-live-wikipedia.png) |
+| *Real HTTPS rendering of `news.ycombinator.com` in Light Mode* | *Real HTTPS rendering of `en.wikipedia.org` with external SVG/image decoding* |
 
 ## Modular Engine Architecture (`crates/`)
 
 | Crate | Role | Core Technology |
 |---|---|---|
-| [`crates/borgor-net`](crates/borgor-net) | Networking, cookies, redirects, `data:` URLs, tracking protection, HTTPS-Only & downloads | `reqwest`, `rustls`, `cookie_store`, `encoding_rs` |
-| [`crates/borgor-dom`](crates/borgor-dom) | HTML5 DOM tree builder, CSS selector matching, live DOM mutation & script/asset collection | `html5ever`, `markup5ever` |
-| [`crates/borgor-style`](crates/borgor-style) | Full CSS cascade, computed styles, inline styles, UA sheet, and Taffy mapping | Servo `stylo`, `stylo_taffy`, `selectors` |
-| [`crates/borgor-layout`](crates/borgor-layout) | Block/Flex/Grid box layout, shaped multi-span text wrapping, hit testing & Find-in-Page rects | `taffy`, `parley` |
-| [`crates/borgor-paint`](crates/borgor-paint) | Offscreen GPU GL WebRender compositor, glyph rasterization, SVG & image decoding, CPU RGBA fallback | `webrender`, `resvg`, `image`, `tiny-skia` |
-| [`crates/borgor-js`](crates/borgor-js) | Per-tab SpiderMonkey realms on shared runtime with DOM, `console`, timers, `localStorage`, and `navigator.webdriver === false` | `mozjs` (Mozilla SpiderMonkey `153`) |
-| [`crates/borgor-media`](crates/borgor-media) | Audio/video decoding & live GStreamer registry capability probing (`H.264`, `H.265`, `VP8`, `VP9`, `AV1`, `AAC`, `Opus`, `MP3`, `MP4`, `WebM`, `HLS`, `DASH`) | `gstreamer`, `gstreamer-app`, `gstreamer-video` |
-| [`crates/borgor-engine`](crates/borgor-engine) | Multi-tab engine worker managing history, zoom, events, userscripts & viewport snapshots | Orchestrates all 7 engine crates |
+| [`crates/borgor-net`](crates/borgor-net) | Networking, disk HTTP cache & cookies, concurrent batch fetch (`fetch_many`), redirects, `data:` URLs, tracking protection, HTTPS-Only & downloads | `reqwest`, `rustls`, `cookie_store`, `encoding_rs` |
+| [`crates/borgor-dom`](crates/borgor-dom) | HTML5 DOM tree builder, CSS selector matching, live DOM mutation, `innerHTML`/`outerHTML`, focus order & GET/POST form serialization | `html5ever`, `markup5ever` |
+| [`crates/borgor-style`](crates/borgor-style) | Full CSS cascade, `@font-face` extraction, `linear-gradient()`, `position: fixed`/`sticky`, `transform: translate`, and Taffy mapping | Servo `stylo`, `stylo_taffy`, `selectors` |
+| [`crates/borgor-layout`](crates/borgor-layout) | Block/Flex/Grid box layout, shaped multi-span text & form control glyphs, `@font-face` registration, hit testing, text selection & Find-in-Page rects | `taffy`, `parley` |
+| [`crates/borgor-paint`](crates/borgor-paint) | Offscreen GPU GL WebRender compositor, `skrifa` outline glyph rasterization, gradients, SVG `<text>`, Canvas 2D & image blitting, CPU RGBA fallback | `webrender`, `skrifa`, `resvg`, `image`, `tiny-skia` |
+| [`crates/borgor-js`](crates/borgor-js) | Per-tab SpiderMonkey realms with DOM, `Promise`/microtasks, `fetch()`/`XHR`, `WebSocket`, `IndexedDB`, `history`, Observers, Custom Elements, Shadow DOM, Canvas 2D & ES modules (`navigator.webdriver === false`) | `mozjs` (Mozilla SpiderMonkey `153`) |
+| [`crates/borgor-media`](crates/borgor-media) | Audio/video decoding, `appsrc` MSE pipeline, mute/volume controls & live GStreamer probe (`H.264`, `H.265`, `VP8`, `VP9`, `AV1`, `AAC`, `Opus`, `MP3`, `MP4`, `WebM`, `MSE`, `WebRTC`) | `gstreamer`, `gstreamer-app`, `gstreamer-video` |
+| [`crates/borgor-engine`](crates/borgor-engine) | Multi-tab engine worker + `--sandbox-worker` JSON stdio IPC managing CSP/CORS, forms, text selection, focus cycling, save/print & snapshots | Orchestrates all 7 engine crates |
 
 ## Scope & Compatibility Notes
 
-- **In-Process Rust Pipeline**: Eliminates Gecko/Firefox subprocesses, Marionette, and X11 window reparenting; works natively on both X11 and Wayland (`eframe`/`winit`) with an automatic `--software-render` (`tiny-skia`) CPU fallback.
-- **Media Codecs**: Probes and decodes common formats via system or side-by-side (`gst-plugins/`) GStreamer 1.x plugins (`gstreamer1.0-libav`, `plugins-base`, `plugins-good`, `plugins-bad`, `plugins-ugly`). Proprietary Widevine DRM / EME is outside scope.
-- **Web Platform Maturity**: Designed around real standards crates (`html5ever`, `stylo`, `taffy`, `parley`, `webrender`, `mozjs`, `gstreamer`); complex modern SPAs relying on unimplemented Web APIs (Canvas 2D/WebGL, IndexedDB, Service Workers, WebRTC) will not yet match full multi-decade browser parity.
+- **In-Process Rust Pipeline + Optional Sandbox Worker**: Eliminates Gecko/Firefox subprocesses, Marionette, and X11 window reparenting; supports X11 and Wayland (`eframe`/`winit`) with automatic `--software-render` (`tiny-skia`) fallback and `--sandbox-worker` stdio isolation.
+- **Media Codecs**: Probes and decodes common formats via system or side-by-side bundled `gstreamer-1.0/` plugins. Proprietary Widevine DRM / EME is outside scope.
+- **Web Platform Parity Note**: Supports core DOM, CSS Flexbox/Grid, Canvas 2D, `fetch()`/`Promise`/SPA routing, and `IndexedDB`/`WebSocket`; heavy GPU WebGL/WebGPU shaders, service-worker background threads, and full ACID-grade CSS float/subgrid edge cases continue to evolve.
 
 ## Build from Source
 
@@ -64,6 +69,7 @@ cargo run --release --bin borgor-browser
 - `--data-dir <PATH>` – Custom session/start-page directory
 - `--bookmarks <PATH>` / `--settings <PATH>` / `--history <PATH>` – Custom JSON storage paths
 - `--headless-check` – Boot engine and exit cleanly for smoke checks
+- `--sandbox-worker` – Run isolated JSON stdio content worker process
 
 ## Keyboard Shortcuts
 
@@ -83,6 +89,9 @@ cargo run --release --bin borgor-browser
 | `Ctrl+F` | Find in page |
 | `F3` / `Ctrl+G` | Next search match |
 | `Shift+F3` / `Ctrl+Shift+G` | Previous search match |
+| `Tab` / `Shift+Tab` | Cycle focusable page inputs and buttons |
+| `Ctrl+C` / `Ctrl+V` | Copy selected page text / Paste into focused page input |
+| `Ctrl+S` / `Ctrl+P` | Save page HTML / Export printable HTML report |
 | `Esc` | Close Find bar, drawer, DevTools, fullscreen, or stop loading |
 | `Ctrl+D` | Bookmark / unbookmark active page |
 | `Ctrl+B` | Toggle Bookmarks drawer |

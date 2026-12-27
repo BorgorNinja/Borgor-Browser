@@ -479,6 +479,7 @@ dependencies = [
  "borgor-net",
  "borgor-paint",
  "borgor-style",
+ "serde_json",
  "url",
 ]
 
@@ -486,8 +487,15 @@ dependencies = [
 name = "borgor-js"
 version = "0.3.0-dev"
 dependencies = [
+ "base64",
  "borgor-dom",
  "mozjs",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tiny-skia",
  "url",
 ]
 
@@ -523,6 +531,7 @@ dependencies = [
  "encoding_rs",
  "reqwest",
  "serde",
+ "serde_json",
  "thiserror 2.0.24",
  "url",
 ]
@@ -539,6 +548,8 @@ dependencies = [
  "glow",
  "image",
  "resvg",
+ "skrifa 0.50.0",
+ "tiny-skia",
  "webrender",
  "webrender_api",
 ]
@@ -5108,6 +5119,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",

@@ -1,13 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use borgor_dom::{Document, NodeId, NodeKind};
-use borgor_js::{JsEngineOwner, JsRuntimeOwner, JsSession};
-use borgor_layout::{FindMatch, LayoutDocument, LayoutEngine};
+use borgor_js::{FetchCallback, JsEngineOwner, JsRuntimeOwner, JsSession, NodeLayoutMetric};
+use borgor_layout::{FindMatch, LayoutDocument, LayoutEngine, LayoutRect};
 use borgor_media::{MediaCodecSupport, MediaPlayer};
 use borgor_net::{DEFAULT_USER_AGENT, DownloadItem, NetPolicy, NetworkClient};
 use borgor_paint::{DecodedImage, decode_image_bytes, rasterize_svg_str};
@@ -24,7 +26,10 @@ pub struct EngineSettings {
     pub do_not_track: bool,
     pub https_only: bool,
     pub block_trackers: bool,
-    pub download_dir: std::path::PathBuf,
+    pub javascript_enabled: bool,
+    pub block_popups: bool,
+    pub download_dir: PathBuf,
+    pub data_dir: Option<PathBuf>,
     pub default_zoom: f64,
     pub start_page_url: String,
 }
@@ -37,7 +42,10 @@ impl Default for EngineSettings {
             do_not_track: true,
             https_only: false,
             block_trackers: true,
+            javascript_enabled: true,
+            block_popups: true,
             download_dir: std::env::temp_dir(),
+            data_dir: None,
             default_zoom: 1.0,
             start_page_url: "borgor://newtab".to_string(),
         }
@@ -78,10 +86,13 @@ pub struct EngineViewportSnapshot {
     pub images: Arc<HashMap<String, DecodedImage>>,
     pub svg_cache: Arc<HashMap<String, DecodedImage>>,
     pub video_frames: HashMap<NodeId, DecodedImage>,
+    pub canvas_frames: HashMap<NodeId, DecodedImage>,
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub find_matches: Vec<FindMatch>,
     pub active_find_index: Option<usize>,
+    pub selection_rects: Vec<LayoutRect>,
+    pub selected_text: String,
     pub hover_href: Option<String>,
     pub dom_summary: Vec<(usize, String)>,
     pub page_source: String,
@@ -104,6 +115,13 @@ pub enum EngineCommand {
     Resize { width: f32, height: f32 },
     PointerMove { x: f32, y: f32 },
     PointerClick { x: f32, y: f32, middle_button: bool },
+    SelectTextRange { x0: f32, y0: f32, x1: f32, y1: f32 },
+    ClearSelection,
+    CycleFocus { backwards: bool },
+    ToggleMediaPlay,
+    ToggleMediaMute,
+    SavePage(PathBuf),
+    PrintToFile(PathBuf),
     Scroll { delta_x: f32, delta_y: f32 },
     KeyInput { text: String, backspace: bool, enter: bool },
     FindInPage { query: String, case_sensitive: bool, backwards: bool },
@@ -222,6 +240,7 @@ struct TabSession {
     image_sizes: HashMap<String, (f32, f32)>,
     svg_cache: Arc<HashMap<String, DecodedImage>>,
     video_frames: HashMap<NodeId, DecodedImage>,
+    canvas_frames: HashMap<NodeId, DecodedImage>,
     media_players: HashMap<NodeId, MediaPlayer>,
     js: Option<JsSession>,
     layout: Option<Arc<LayoutDocument>>,
@@ -231,6 +250,8 @@ struct TabSession {
     find_case: bool,
     find_matches: Vec<FindMatch>,
     active_find: Option<usize>,
+    selection_rects: Vec<LayoutRect>,
+    selected_text: String,
     hover_node: Option<NodeId>,
     hover_href: Option<String>,
     focus_node: Option<NodeId>,
@@ -253,6 +274,7 @@ impl TabSession {
             image_sizes: HashMap::new(),
             svg_cache: Arc::new(HashMap::new()),
             video_frames: HashMap::new(),
+            canvas_frames: HashMap::new(),
             media_players: HashMap::new(),
             js: None,
             layout: None,
@@ -262,6 +284,8 @@ impl TabSession {
             find_case: false,
             find_matches: Vec::new(),
             active_find: None,
+            selection_rects: Vec::new(),
+            selected_text: String::new(),
             hover_node: None,
             hover_href: None,
             focus_node: None,
@@ -283,6 +307,7 @@ struct EngineContext {
     js_runtime: Option<JsRuntimeOwner>,
     net: NetworkClient,
     layout_engine: LayoutEngine,
+    loaded_font_urls: HashSet<String>,
     codecs: MediaCodecSupport,
     settings: EngineSettings,
     viewport_w: f32,
@@ -346,6 +371,7 @@ fn run_engine_worker(
         do_not_track: settings.do_not_track,
         tracking_protection: settings.block_trackers,
         download_dir: settings.download_dir.clone(),
+        data_dir: settings.data_dir.clone(),
     };
     let net = NetworkClient::new(policy).unwrap_or_else(|_| NetworkClient::new(NetPolicy::default()).unwrap());
 
@@ -354,6 +380,7 @@ fn run_engine_worker(
         js_runtime,
         net,
         layout_engine: LayoutEngine::new(),
+        loaded_font_urls: HashSet::new(),
         codecs: codecs.clone(),
         settings: settings.clone(),
         viewport_w,
@@ -374,7 +401,7 @@ fn run_engine_worker(
     let target = initial_url
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| settings.home_url.clone());
-    load_url_into_tab(&mut ctx, 0, &target, true);
+    load_url_into_tab(&mut ctx, 0, &target, true, &emit);
     emit_sync(&ctx, &emit, "Ready");
 
     let mut last_tick = Instant::now();
@@ -424,12 +451,12 @@ fn handle_command(
     let idx = ctx.active_tab_idx.min(ctx.tabs.len().saturating_sub(1));
     match cmd {
         EngineCommand::Navigate(url) => {
-            load_url_into_tab(ctx, idx, &url, true);
+            load_url_into_tab(ctx, idx, &url, true, emit);
             emit_sync(ctx, emit, &format!("Loaded {url}"));
         }
         EngineCommand::OpenHome => {
             let home = ctx.settings.home_url.clone();
-            load_url_into_tab(ctx, idx, &home, true);
+            load_url_into_tab(ctx, idx, &home, true, emit);
             emit_sync(ctx, emit, "Loaded Home");
         }
         EngineCommand::NewTab(opt_url) => {
@@ -441,14 +468,14 @@ fn handle_command(
             let target = opt_url
                 .filter(|u| !u.trim().is_empty())
                 .unwrap_or_else(|| ctx.settings.start_page_url.clone());
-            load_url_into_tab(ctx, new_idx, &target, true);
+            load_url_into_tab(ctx, new_idx, &target, true, emit);
             emit_sync(ctx, emit, "Opened new tab");
         }
         EngineCommand::CloseTab(handle) => {
             if let Some(pos) = ctx.tabs.iter().position(|t| t.handle == handle) {
                 if ctx.tabs.len() == 1 {
                     let home = ctx.settings.start_page_url.clone();
-                    load_url_into_tab(ctx, 0, &home, true);
+                    load_url_into_tab(ctx, 0, &home, true, emit);
                 } else {
                     ctx.tabs.remove(pos);
                     if ctx.active_tab_idx >= ctx.tabs.len() {
@@ -470,7 +497,7 @@ fn handle_command(
             if tab.history_idx > 0 {
                 tab.history_idx -= 1;
                 let url = tab.history[tab.history_idx].clone();
-                load_url_into_tab(ctx, idx, &url, false);
+                load_url_into_tab(ctx, idx, &url, false, emit);
                 emit_sync(ctx, emit, &format!("Back to {url}"));
             }
         }
@@ -479,7 +506,7 @@ fn handle_command(
             if tab.history_idx + 1 < tab.history.len() {
                 tab.history_idx += 1;
                 let url = tab.history[tab.history_idx].clone();
-                load_url_into_tab(ctx, idx, &url, false);
+                load_url_into_tab(ctx, idx, &url, false, emit);
                 emit_sync(ctx, emit, &format!("Forward to {url}"));
             }
         }
@@ -488,7 +515,7 @@ fn handle_command(
             if matches!(cmd, EngineCommand::HardReload) {
                 ctx.net.clear_cache_and_reset();
             }
-            load_url_into_tab(ctx, idx, &url, false);
+            load_url_into_tab(ctx, idx, &url, false, emit);
             emit_sync(ctx, emit, "Reloaded");
         }
         EngineCommand::Stop => {
@@ -554,7 +581,7 @@ fn handle_command(
                 if middle_button {
                     handle_command(ctx, EngineCommand::NewTab(Some(href)), emit);
                 } else {
-                    load_url_into_tab(ctx, idx, &href, true);
+                    load_url_into_tab(ctx, idx, &href, true, emit);
                     emit_sync(ctx, emit, &format!("Navigated to {href}"));
                 }
                 return;
@@ -562,26 +589,56 @@ fn handle_command(
 
             if let Some(nid) = hit_node {
                 let mut needs_relayout = false;
+                let mut submit_trigger = None;
+                let mut select_cycled = false;
                 {
                     let tab = &mut ctx.tabs[idx];
                     tab.focus_node = Some(nid);
+                    tab.selection_rects.clear();
+                    tab.selected_text.clear();
                     if let Some(ref mut js) = tab.js {
                         let st_arc = js.state();
                         if let Ok(mut st) = st_arc.lock() {
                             st.doc.focused_node = Some(nid);
                             if hit_tag.as_deref() == Some("input") {
-                                let is_toggle = st
+                                let input_type = st
                                     .doc
                                     .node(nid)
                                     .as_element()
                                     .and_then(|e| e.get_attr("type"))
-                                    .is_some_and(|t| t == "checkbox" || t == "radio");
-                                if is_toggle {
+                                    .unwrap_or("text")
+                                    .to_ascii_lowercase();
+                                if input_type == "checkbox" || input_type == "radio" {
                                     st.doc.toggle_form_checked(nid);
+                                } else if input_type == "submit" {
+                                    submit_trigger = Some(nid);
+                                }
+                            } else if hit_tag.as_deref() == Some("select") {
+                                let opts = st.doc.select_options(nid);
+                                if !opts.is_empty() {
+                                    let cur = st.doc.form_value(nid);
+                                    let pos = opts.iter().position(|(v, _)| v == &cur).unwrap_or(0);
+                                    let next_val = opts[(pos + 1) % opts.len()].0.clone();
+                                    st.doc.set_form_value(nid, next_val);
+                                    select_cycled = true;
+                                }
+                            } else if hit_tag.as_deref() == Some("button") {
+                                let btn_type = st
+                                    .doc
+                                    .node(nid)
+                                    .as_element()
+                                    .and_then(|e| e.get_attr("type"))
+                                    .unwrap_or("submit")
+                                    .to_ascii_lowercase();
+                                if btn_type == "submit" {
+                                    submit_trigger = Some(nid);
                                 }
                             }
                         }
                         js.dispatch_node_event(nid, "click");
+                        if select_cycled {
+                            js.dispatch_node_event(nid, "change");
+                        }
                         needs_relayout = true;
                     }
                     if let Some(player) = tab.media_players.get_mut(&nid) {
@@ -592,10 +649,163 @@ fn handle_command(
                         }
                     }
                 }
+                if let Some(trigger_nid) = submit_trigger
+                    && submit_form_from_node(ctx, idx, trigger_nid, emit)
+                {
+                    emit_sync(ctx, emit, "Submitted form");
+                    return;
+                }
                 if needs_relayout {
                     relayout_tab(ctx, idx);
                     emit_sync(ctx, emit, "");
                 }
+            } else {
+                let tab = &mut ctx.tabs[idx];
+                if !tab.selection_rects.is_empty() || !tab.selected_text.is_empty() {
+                    tab.selection_rects.clear();
+                    tab.selected_text.clear();
+                    emit_sync(ctx, emit, "");
+                }
+            }
+        }
+        EngineCommand::SelectTextRange { x0, y0, x1, y1 } => {
+            let tab = &mut ctx.tabs[idx];
+            let zoom = tab.zoom as f32;
+            let dx0 = (x0 / zoom) + tab.scroll_x;
+            let dy0 = (y0 / zoom) + tab.scroll_y;
+            let dx1 = (x1 / zoom) + tab.scroll_x;
+            let dy1 = (y1 / zoom) + tab.scroll_y;
+            if let Some(layout) = &tab.layout {
+                let (txt, rects) = layout.extract_text_range(dx0, dy0, dx1, dy1);
+                if txt != tab.selected_text || rects.len() != tab.selection_rects.len() {
+                    tab.selected_text = txt;
+                    tab.selection_rects = rects;
+                    emit_sync(ctx, emit, "");
+                }
+            }
+        }
+        EngineCommand::ClearSelection => {
+            let tab = &mut ctx.tabs[idx];
+            if !tab.selected_text.is_empty() || !tab.selection_rects.is_empty() {
+                tab.selected_text.clear();
+                tab.selection_rects.clear();
+                emit_sync(ctx, emit, "");
+            }
+        }
+        EngineCommand::CycleFocus { backwards } => {
+            let mut changed = false;
+            {
+                let tab = &mut ctx.tabs[idx];
+                if let Some(ref mut js) = tab.js {
+                    let st_arc = js.state();
+                    if let Ok(mut st) = st_arc.lock() {
+                        let nodes = st.doc.collect_focusable_nodes();
+                        if !nodes.is_empty() {
+                            let next = if let Some(cur) = tab.focus_node
+                                && let Some(pos) = nodes.iter().position(|&id| id == cur)
+                            {
+                                if backwards {
+                                    nodes[(pos + nodes.len() - 1) % nodes.len()]
+                                } else {
+                                    nodes[(pos + 1) % nodes.len()]
+                                }
+                            } else if backwards {
+                                *nodes.last().unwrap()
+                            } else {
+                                nodes[0]
+                            };
+                            tab.focus_node = Some(next);
+                            st.doc.focused_node = Some(next);
+                            if let Some(layout) = &tab.layout
+                                && let Some(bx) = layout.boxes.iter().find(|b| b.node_id == next)
+                            {
+                                let target_y = (bx.rect.y - layout.viewport_height * 0.35).max(0.0);
+                                let (cx, cy) = layout.scroll_clamp(tab.scroll_x, target_y);
+                                tab.scroll_x = cx;
+                                tab.scroll_y = cy;
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                relayout_tab(ctx, idx);
+                emit_sync(ctx, emit, "");
+            }
+        }
+        EngineCommand::ToggleMediaPlay => {
+            let tab = &mut ctx.tabs[idx];
+            let mut label = String::new();
+            for player in tab.media_players.values_mut() {
+                if player.is_playing() {
+                    player.pause();
+                    label = "Media paused".to_string();
+                } else {
+                    player.play();
+                    label = "Media playing".to_string();
+                }
+            }
+            if !label.is_empty() {
+                emit_sync(ctx, emit, &label);
+            }
+        }
+        EngineCommand::ToggleMediaMute => {
+            let tab = &mut ctx.tabs[idx];
+            let mut label = String::new();
+            for player in tab.media_players.values_mut() {
+                let next_muted = !player.is_muted();
+                player.set_muted(next_muted);
+                label = if next_muted {
+                    "Media muted".to_string()
+                } else {
+                    "Media unmuted".to_string()
+                };
+            }
+            if !label.is_empty() {
+                emit_sync(ctx, emit, &label);
+            }
+        }
+        EngineCommand::SavePage(path) => {
+            let tab = &ctx.tabs[idx];
+            let content = if let Some(ref js) = tab.js
+                && let Ok(st) = js.state().lock()
+            {
+                st.doc.outer_html(st.doc.root)
+            } else {
+                tab.raw_html.clone()
+            };
+            match fs::write(&path, content) {
+                Ok(_) => emit_sync(ctx, emit, &format!("Saved page to {}", path.display())),
+                Err(e) => emit(EngineEvent::Error(format!("Failed saving page: {e}"))),
+            }
+        }
+        EngineCommand::PrintToFile(path) => {
+            let tab = &ctx.tabs[idx];
+            let mut printable = String::new();
+            printable.push_str(&format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>{} - Print</title><style>body{{font-family:sans-serif;max-width:860px;margin:24px auto;line-height:1.5;color:#111}}header{{border-bottom:1px solid #ccc;margin-bottom:18px;padding-bottom:8px}}</style></head><body>\n",
+                tab.title
+            ));
+            printable.push_str(&format!(
+                "<header><h1>{}</h1><div>Source: {}</div></header>\n",
+                tab.title, tab.url
+            ));
+            if let Some(ref layout) = tab.layout {
+                for run in &layout.text_runs {
+                    if !run.text.trim().is_empty() {
+                        printable.push_str(&format!("<p>{}</p>\n", run.text));
+                    }
+                }
+            }
+            printable.push_str("</body></html>");
+            match fs::write(&path, printable) {
+                Ok(_) => emit_sync(
+                    ctx,
+                    emit,
+                    &format!("Exported printable document to {}", path.display()),
+                ),
+                Err(e) => emit(EngineEvent::Error(format!("Failed printing page: {e}"))),
             }
         }
         EngineCommand::Scroll { delta_x, delta_y } => {
@@ -612,7 +822,7 @@ fn handle_command(
             }
         }
         EngineCommand::KeyInput { text, backspace, enter } => {
-            let mut submit_form = false;
+            let mut submit_node = None;
             let mut changed = false;
             {
                 let tab = &mut ctx.tabs[idx];
@@ -638,17 +848,23 @@ fn handle_command(
                                 st.doc.set_form_value(nid, cur);
                             }
                             if enter {
-                                submit_form = true;
+                                submit_node = Some(nid);
                             }
                         }
                     }
                     if changed {
                         js.dispatch_node_event(nid, "input");
                     }
-                    if submit_form {
+                    if submit_node.is_some() {
                         js.dispatch_node_event(nid, "change");
                     }
                 }
+            }
+            if let Some(nid) = submit_node
+                && submit_form_from_node(ctx, idx, nid, emit)
+            {
+                emit_sync(ctx, emit, "Submitted form");
+                return;
             }
             if changed {
                 relayout_tab(ctx, idx);
@@ -728,7 +944,7 @@ fn handle_command(
                 }
             }
             if let Some(target) = nav {
-                load_url_into_tab(ctx, idx, &target, true);
+                load_url_into_tab(ctx, idx, &target, true, emit);
             } else {
                 relayout_tab(ctx, idx);
             }
@@ -742,6 +958,7 @@ fn handle_command(
                 do_not_track: s.do_not_track,
                 tracking_protection: s.block_trackers,
                 download_dir: s.download_dir,
+                data_dir: s.data_dir,
             });
             if theme_changed {
                 relayout_tab(ctx, idx);
@@ -786,8 +1003,14 @@ fn handle_command(
 fn pump_active_tab(ctx: &mut EngineContext, emit: &impl Fn(EngineEvent)) {
     let idx = ctx.active_tab_idx.min(ctx.tabs.len().saturating_sub(1));
     let mut dirty_dom = false;
+    let mut dirty_canvas = false;
     let mut dirty_video = false;
     let mut pending_nav = None;
+    let mut pending_popups = Vec::new();
+    let mut pending_history_url = None;
+    let mut pending_scroll = None;
+    let mut pending_media_cmds = Vec::new();
+    let mut pending_form_submit = None;
 
     {
         let tab = &mut ctx.tabs[idx];
@@ -799,6 +1022,25 @@ fn pump_active_tab(ctx: &mut EngineContext, emit: &impl Fn(EngineEvent)) {
                     dirty_dom = true;
                 }
                 pending_nav = st.pending_navigation.take();
+                pending_popups = std::mem::take(&mut st.pending_popups);
+                pending_history_url = st.pending_history_url.take();
+                pending_scroll = st.pending_scroll.take();
+                pending_media_cmds = std::mem::take(&mut st.pending_media_cmds);
+                pending_form_submit = st.pending_form_submit.take();
+                for (&cid, surf) in &mut st.canvases {
+                    if surf.dirty {
+                        surf.dirty = false;
+                        tab.canvas_frames.insert(
+                            cid,
+                            DecodedImage {
+                                width: surf.width,
+                                height: surf.height,
+                                rgba: surf.to_rgba_straight(),
+                            },
+                        );
+                        dirty_canvas = true;
+                    }
+                }
             }
         }
         for (&node_id, player) in &mut tab.media_players {
@@ -814,10 +1056,56 @@ fn pump_active_tab(ctx: &mut EngineContext, emit: &impl Fn(EngineEvent)) {
                 dirty_video = true;
             }
         }
+        for (nid, op) in pending_media_cmds {
+            if let Some(player) = tab.media_players.get_mut(&nid) {
+                match op.as_str() {
+                    "play" => player.play(),
+                    "pause" => player.pause(),
+                    "mute" => player.set_muted(true),
+                    "unmute" => player.set_muted(false),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(next_url) = pending_history_url
+            && next_url != tab.url
+        {
+            tab.url = next_url.clone();
+            if tab.history_idx + 1 < tab.history.len() {
+                tab.history.truncate(tab.history_idx + 1);
+            }
+            tab.history.push(next_url);
+            tab.history_idx = tab.history.len().saturating_sub(1);
+            dirty_dom = true;
+        }
+        if let Some((sx, sy)) = pending_scroll {
+            if let Some(layout) = &tab.layout {
+                let (cx, cy) = layout.scroll_clamp(sx, sy);
+                tab.scroll_x = cx;
+                tab.scroll_y = cy;
+            } else {
+                tab.scroll_x = sx.max(0.0);
+                tab.scroll_y = sy.max(0.0);
+            }
+            dirty_canvas = true;
+        }
+    }
+
+    if !ctx.settings.block_popups {
+        for pop_url in pending_popups {
+            handle_command(ctx, EngineCommand::NewTab(Some(pop_url)), emit);
+        }
+    }
+
+    if let Some(trigger_nid) = pending_form_submit
+        && submit_form_from_node(ctx, idx, trigger_nid, emit)
+    {
+        emit_sync(ctx, emit, "Submitted form");
+        return;
     }
 
     if let Some(target) = pending_nav {
-        load_url_into_tab(ctx, idx, &target, true);
+        load_url_into_tab(ctx, idx, &target, true, emit);
         emit_sync(ctx, emit, &format!("Navigated to {target}"));
         return;
     }
@@ -825,13 +1113,149 @@ fn pump_active_tab(ctx: &mut EngineContext, emit: &impl Fn(EngineEvent)) {
     if dirty_dom {
         relayout_tab(ctx, idx);
         emit_sync(ctx, emit, "");
-    } else if dirty_video {
+    } else if dirty_video || dirty_canvas {
         ctx.tabs[idx].generation += 1;
         emit_sync(ctx, emit, "");
     }
 }
 
-fn load_url_into_tab(ctx: &mut EngineContext, idx: usize, raw_url: &str, push_history: bool) {
+fn parse_csp_script_src(csp_header: Option<&str>, doc: &Document) -> Option<Vec<String>> {
+    let mut raw_policy = csp_header.map(str::to_string);
+    if raw_policy.is_none() {
+        for meta in doc.query_selector_simple("meta") {
+            if let Some(el) = doc.node(meta).as_element()
+                && el
+                    .get_attr("http-equiv")
+                    .is_some_and(|h| h.eq_ignore_ascii_case("content-security-policy"))
+                && let Some(c) = el.get_attr("content")
+            {
+                raw_policy = Some(c.to_string());
+                break;
+            }
+        }
+    }
+    let policy = raw_policy?;
+    for directive in policy.split(';') {
+        let mut parts = directive.split_ascii_whitespace();
+        if let Some(name) = parts.next()
+            && name.eq_ignore_ascii_case("script-src")
+        {
+            return Some(parts.map(|s| s.to_ascii_lowercase()).collect());
+        }
+    }
+    None
+}
+
+fn csp_allows_script(
+    script_src: Option<&[String]>,
+    page_url: &str,
+    src_url: Option<&str>,
+) -> bool {
+    let Some(tokens) = script_src else {
+        return true;
+    };
+    if tokens.iter().any(|t| t == "'none'") {
+        return false;
+    }
+    match src_url {
+        None => tokens.iter().any(|t| t == "'unsafe-inline'" || t == "*"),
+        Some(url_str) => {
+            if tokens.iter().any(|t| t == "*") {
+                return true;
+            }
+            let page_u = Url::parse(page_url).ok();
+            let src_u = Url::parse(url_str).ok();
+            let same_origin = page_u
+                .as_ref()
+                .zip(src_u.as_ref())
+                .is_some_and(|(a, b)| a.origin() == b.origin());
+            if same_origin && tokens.iter().any(|t| t == "'self'") {
+                return true;
+            }
+            if let Some(ref su) = src_u {
+                let host = su.host_str().unwrap_or("").to_ascii_lowercase();
+                let scheme_tok = format!("{}:", su.scheme().to_ascii_lowercase());
+                tokens.iter().any(|t| {
+                    let clean = t.trim_matches('\'');
+                    clean == scheme_tok || clean == host || url_str.to_ascii_lowercase().starts_with(clean)
+                })
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn submit_form_from_node(
+    ctx: &mut EngineContext,
+    idx: usize,
+    trigger_nid: NodeId,
+    emit: &impl Fn(EngineEvent),
+) -> bool {
+    let submission = {
+        let tab = &ctx.tabs[idx];
+        let Some(ref js) = tab.js else {
+            return false;
+        };
+        let st_arc = js.state();
+        let Ok(st) = st_arc.lock() else {
+            return false;
+        };
+        st.doc.serialize_form_submission(trigger_nid)
+    };
+    let Some((method, action_url, body)) = submission else {
+        return false;
+    };
+    if method == "POST" {
+        let headers = vec![(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )];
+        match ctx.net.request_with_options("POST", &action_url, &headers, Some(&body)) {
+            Ok(res) => {
+                if res.is_attachment() {
+                    if ctx.net.save_resource_as_download(&res).is_ok() {
+                        emit(EngineEvent::DownloadsUpdated(ctx.net.downloads()));
+                    }
+                    return true;
+                }
+                load_html_document_into_tab(
+                    ctx,
+                    idx,
+                    res.final_url.clone(),
+                    res.as_text(),
+                    res.header("content-security-policy").map(str::to_string),
+                    true,
+                    emit,
+                );
+                true
+            }
+            Err(err) => {
+                load_html_document_into_tab(
+                    ctx,
+                    idx,
+                    action_url.clone(),
+                    error_page_html(&action_url, &err.to_string()),
+                    None,
+                    true,
+                    emit,
+                );
+                true
+            }
+        }
+    } else {
+        load_url_into_tab(ctx, idx, &action_url, true, emit);
+        true
+    }
+}
+
+fn load_url_into_tab(
+    ctx: &mut EngineContext,
+    idx: usize,
+    raw_url: &str,
+    push_history: bool,
+    emit: &impl Fn(EngineEvent),
+) {
     let trimmed = raw_url.trim();
     let target = if trimmed.is_empty() {
         ctx.settings.start_page_url.clone()
@@ -839,26 +1263,32 @@ fn load_url_into_tab(ctx: &mut EngineContext, idx: usize, raw_url: &str, push_hi
         trimmed.to_string()
     };
 
-    let (resolved_url, html) = if target == "borgor://newtab"
+    let (resolved_url, html, csp_header) = if target == "borgor://newtab"
         || target.ends_with("borgor_newtab.html") && !target.starts_with("http")
     {
         if let Some(file_path) = target.strip_prefix("file://")
             && let Ok(disk_html) = fs::read_to_string(file_path)
         {
-            (target.clone(), disk_html)
+            (target.clone(), disk_html, None)
         } else {
-            ("borgor://newtab".to_string(), builtin_newtab_html(&ctx.codecs))
+            ("borgor://newtab".to_string(), builtin_newtab_html(&ctx.codecs), None)
         }
     } else if target == "borgor://codecs" {
-        ("borgor://codecs".to_string(), builtin_codecs_html(&ctx.codecs))
+        ("borgor://codecs".to_string(), builtin_codecs_html(&ctx.codecs), None)
     } else if target == "about:blank" {
-        ("about:blank".to_string(), "<!doctype html><html><head><title>Blank</title></head><body></body></html>".to_string())
+        (
+            "about:blank".to_string(),
+            "<!doctype html><html><head><title>Blank</title></head><body></body></html>"
+                .to_string(),
+            None,
+        )
     } else if let Some(path) = target.strip_prefix("file://") {
         match fs::read_to_string(path) {
-            Ok(content) => (target.clone(), content),
+            Ok(content) => (target.clone(), content, None),
             Err(err) => (
                 target.clone(),
                 error_page_html(&target, &format!("Failed reading local file: {err}")),
+                None,
             ),
         }
     } else {
@@ -866,49 +1296,106 @@ fn load_url_into_tab(ctx: &mut EngineContext, idx: usize, raw_url: &str, push_hi
         match parsed {
             Some(u) if matches!(u.scheme(), "http" | "https" | "data") => {
                 match ctx.net.fetch(u.as_str(), false) {
-                    Ok(res) => (res.final_url.clone(), res.as_text()),
+                    Ok(res) => {
+                        if res.is_attachment() {
+                            if ctx.net.save_resource_as_download(&res).is_ok() {
+                                emit(EngineEvent::DownloadsUpdated(ctx.net.downloads()));
+                            }
+                            return;
+                        }
+                        let csp = res.header("content-security-policy").map(str::to_string);
+                        (res.final_url.clone(), res.as_text(), csp)
+                    }
                     Err(err) => (
                         u.to_string(),
                         error_page_html(u.as_str(), &err.to_string()),
+                        None,
                     ),
                 }
             }
             _ => (
                 target.clone(),
                 error_page_html(&target, "Unsupported URL scheme"),
+                None,
             ),
         }
     };
 
+    load_html_document_into_tab(ctx, idx, resolved_url, html, csp_header, push_history, emit);
+}
+
+fn load_html_document_into_tab(
+    ctx: &mut EngineContext,
+    idx: usize,
+    resolved_url: String,
+    html: String,
+    csp_header: Option<String>,
+    push_history: bool,
+    _emit: &impl Fn(EngineEvent),
+) {
     let doc = Document::parse_html(&html, &resolved_url);
+    let csp_scripts = parse_csp_script_src(csp_header.as_deref(), &doc);
     let (inline_css, link_css_urls) = doc.collect_stylesheets();
+    let css_list: Vec<String> = link_css_urls.into_iter().take(16).collect();
     let mut author_css = inline_css;
-    for css_url in link_css_urls.into_iter().take(12) {
-        if let Ok(res) = ctx.net.fetch(&css_url, false) {
-            author_css.push(res.as_text());
+    for (_, res) in ctx.net.fetch_many(&css_list) {
+        if let Ok(r) = res {
+            author_css.push(r.as_text());
         }
     }
 
-    // Fetch and decode <img> assets
+    // Fetch and decode <img> assets concurrently
     let mut images = HashMap::new();
     let mut image_sizes = HashMap::new();
-    for img_url in doc.collect_image_urls().into_iter().take(32) {
-        let bytes_opt = if let Some(p) = img_url.strip_prefix("file://") {
-            fs::read(p).ok()
+    let mut net_img_urls = Vec::new();
+    for img_url in doc.collect_image_urls().into_iter().take(40) {
+        if let Some(p) = img_url.strip_prefix("file://") {
+            if let Ok(bytes) = fs::read(p)
+                && let Some(decoded) = decode_or_svg(&bytes)
+            {
+                image_sizes.insert(img_url.clone(), (decoded.width as f32, decoded.height as f32));
+                images.insert(img_url, decoded);
+            }
         } else {
-            ctx.net.fetch(&img_url, false).ok().map(|r| r.bytes)
-        };
-        if let Some(bytes) = bytes_opt
-            && let Some(decoded) = decode_image_bytes(&bytes)
+            net_img_urls.push(img_url);
+        }
+    }
+    for (img_url, res) in ctx.net.fetch_many(&net_img_urls) {
+        if let Ok(r) = res
+            && let Some(decoded) = decode_or_svg(&r.bytes)
         {
             image_sizes.insert(img_url.clone(), (decoded.width as f32, decoded.height as f32));
             images.insert(img_url, decoded);
         }
     }
 
-    // Collect scripts before mutating JS session
+    // Collect scripts & external script map before mutating JS session
     let scripts = doc.collect_scripts();
-    let media_entries = doc.collect_media_urls();
+    let script_urls: Vec<String> = scripts
+        .iter()
+        .filter_map(|s| s.src.clone())
+        .filter(|u| csp_allows_script(csp_scripts.as_deref(), &resolved_url, Some(u)))
+        .take(24)
+        .collect();
+    let mut fetched_scripts: HashMap<String, String> = HashMap::new();
+    for (u, res) in ctx.net.fetch_many(&script_urls) {
+        if let Ok(r) = res {
+            fetched_scripts.insert(u, r.as_text());
+        }
+    }
+
+    let media_entries: Vec<(NodeId, String, bool, bool)> = doc
+        .collect_media_urls()
+        .into_iter()
+        .map(|(nid, u, auto)| {
+            let muted = doc
+                .node(nid)
+                .as_element()
+                .and_then(|e| e.get_attr("muted"))
+                .is_some();
+            (nid, u, auto, muted)
+        })
+        .collect();
     let initial_title = {
         let t = doc.title();
         if t.is_empty() {
@@ -922,6 +1409,9 @@ fn load_url_into_tab(ctx: &mut EngineContext, idx: usize, raw_url: &str, push_hi
     tab.js = None;
     tab.media_players.clear();
     tab.video_frames.clear();
+    tab.canvas_frames.clear();
+    tab.selection_rects.clear();
+    tab.selected_text.clear();
     tab.url = resolved_url.clone();
     tab.raw_html = html;
     tab.title = initial_title;
@@ -961,22 +1451,105 @@ fn load_url_into_tab(ctx: &mut EngineContext, idx: usize, raw_url: &str, push_hi
             DEFAULT_USER_AGENT,
         ) {
             Ok(mut session) => {
-                for sc in scripts {
-                    if let Some(src_url) = sc.src {
-                        if let Ok(res) = ctx.net.fetch(&src_url, false) {
-                            let _ = session.evaluate(&res.as_text(), &src_url);
+                let net_clone = ctx.net.clone();
+                let fetch_base_url = resolved_url.clone();
+                let page_origin = Url::parse(&resolved_url).ok().map(|u| u.origin());
+                let fetch_cb: FetchCallback = Arc::new(move |method, req_url, headers, body| {
+                    let target_u = Url::parse(&fetch_base_url)
+                        .ok()
+                        .and_then(|b| b.join(req_url).ok())
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| req_url.to_string());
+                    let res = net_clone
+                        .request_with_options(method, &target_u, headers, body)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(ref po) = page_origin
+                        && let Ok(fu) = Url::parse(&res.final_url)
+                        && matches!(fu.scheme(), "http" | "https")
+                        && fu.origin() != *po
+                    {
+                        let acao = res.header("access-control-allow-origin").unwrap_or("");
+                        let po_ascii = po.ascii_serialization();
+                        if acao != "*" && acao != po_ascii {
+                            return Err(format!(
+                                "CORS policy blocked cross-origin fetch to {}",
+                                res.final_url
+                            ));
                         }
-                    } else if !sc.inline_code.trim().is_empty() {
-                        let _ = session.evaluate(&sc.inline_code, &resolved_url);
+                    }
+                    Ok((res.status, res.final_url.clone(), res.headers.clone(), res.as_text()))
+                });
+                if let Ok(mut st) = session.state().lock() {
+                    st.set_data_dir(ctx.settings.data_dir.clone());
+                    st.fetch_cb = Some(fetch_cb);
+                }
+
+                if ctx.settings.javascript_enabled {
+                    let net_for_mod = ctx.net.clone();
+                    let mod_resolver = |dep_url: &str| -> Option<String> {
+                        if !csp_allows_script(csp_scripts.as_deref(), &resolved_url, Some(dep_url)) {
+                            return None;
+                        }
+                        if let Some(cached) = fetched_scripts.get(dep_url) {
+                            return Some(cached.clone());
+                        }
+                        net_for_mod.fetch(dep_url, false).ok().map(|r| r.as_text())
+                    };
+                    let mut deferred_scripts = Vec::new();
+                    for sc in scripts {
+                        if sc.is_defer && sc.src.is_some() {
+                            deferred_scripts.push(sc);
+                            continue;
+                        }
+                        if let Some(src_url) = sc.src {
+                            if csp_allows_script(
+                                csp_scripts.as_deref(),
+                                &resolved_url,
+                                Some(&src_url),
+                            ) && let Some(code) = fetched_scripts.get(&src_url)
+                            {
+                                if sc.is_module {
+                                    let _ = session.evaluate_module(code, &src_url, &mod_resolver);
+                                } else {
+                                    let _ = session.evaluate(code, &src_url);
+                                }
+                            }
+                        } else if !sc.inline_code.trim().is_empty()
+                            && csp_allows_script(csp_scripts.as_deref(), &resolved_url, None)
+                        {
+                            if sc.is_module {
+                                let _ = session.evaluate_module(
+                                    &sc.inline_code,
+                                    &resolved_url,
+                                    &mod_resolver,
+                                );
+                            } else {
+                                let _ = session.evaluate(&sc.inline_code, &resolved_url);
+                            }
+                        }
+                    }
+                    for sc in deferred_scripts {
+                        if let Some(src_url) = sc.src
+                            && let Some(code) = fetched_scripts.get(&src_url)
+                        {
+                            if sc.is_module {
+                                let _ = session.evaluate_module(code, &src_url, &mod_resolver);
+                            } else {
+                                let _ = session.evaluate(code, &src_url);
+                            }
+                        }
                     }
                 }
+
                 for us in &ctx.userscripts {
                     if us.enabled && !us.script.trim().is_empty() {
                         let _ = session.evaluate(&us.script, &format!("userscript://{}", us.id));
                     }
                 }
-                session.fire_document_ready();
-                session.pump_due_timers();
+                if ctx.settings.javascript_enabled {
+                    session.fire_document_ready();
+                    session.pump_due_timers();
+                }
                 tab.js = Some(session);
             }
             Err(_) => {
@@ -986,13 +1559,25 @@ fn load_url_into_tab(ctx: &mut EngineContext, idx: usize, raw_url: &str, push_hi
     }
 
     // Start GStreamer media pipelines for <video> / <audio>
-    for (nid, media_url, autoplay) in media_entries {
-        if let Ok(player) = MediaPlayer::open_uri(&media_url, autoplay, false) {
+    for (nid, media_url, autoplay, muted) in media_entries {
+        if let Ok(player) = MediaPlayer::open_uri(&media_url, autoplay, muted) {
             tab.media_players.insert(nid, player);
         }
     }
 
     relayout_tab(ctx, idx);
+}
+
+fn decode_or_svg(bytes: &[u8]) -> Option<DecodedImage> {
+    if let Some(decoded) = decode_image_bytes(bytes) {
+        return Some(decoded);
+    }
+    if let Ok(text) = std::str::from_utf8(bytes)
+        && text.contains("<svg")
+    {
+        return rasterize_svg_str(text, None, None);
+    }
+    None
 }
 
 fn relayout_tab(ctx: &mut EngineContext, idx: usize) {
@@ -1025,6 +1610,25 @@ fn relayout_tab(ctx: &mut EngineContext, idx: usize) {
         focus_node: tab.focus_node,
     };
     let styled = StyledDocument::compute(&doc_snapshot, &css_refs, &style_cfg);
+
+    let missing_fonts: Vec<String> = styled
+        .font_faces
+        .iter()
+        .map(|ff| ff.url.clone())
+        .filter(|u| !ctx.loaded_font_urls.contains(u))
+        .take(8)
+        .collect();
+    if !missing_fonts.is_empty() {
+        for (u, res) in ctx.net.fetch_many(&missing_fonts) {
+            ctx.loaded_font_urls.insert(u);
+            if let Ok(r) = res
+                && !r.bytes.is_empty()
+            {
+                ctx.layout_engine.register_font_bytes(r.bytes);
+            }
+        }
+    }
+
     let layout = Arc::new(ctx.layout_engine.compute_layout(
         &doc_snapshot,
         &styled,
@@ -1032,6 +1636,37 @@ fn relayout_tab(ctx: &mut EngineContext, idx: usize) {
         vw,
         vh,
     ));
+
+    // Sync canvas pixels and bounding client rects back to JS state
+    if let Some(ref js) = tab.js
+        && let Ok(mut st) = js.state().lock()
+    {
+        for bx in &layout.boxes {
+            st.layout_metrics.insert(
+                bx.node_id,
+                NodeLayoutMetric {
+                    x: bx.rect.x,
+                    y: bx.rect.y,
+                    width: bx.rect.width,
+                    height: bx.rect.height,
+                },
+            );
+        }
+        st.layout_metrics_changed = true;
+        for (&cid, surf) in &mut st.canvases {
+            if surf.dirty || !tab.canvas_frames.contains_key(&cid) {
+                surf.dirty = false;
+                tab.canvas_frames.insert(
+                    cid,
+                    DecodedImage {
+                        width: surf.width,
+                        height: surf.height,
+                        rgba: surf.to_rgba_straight(),
+                    },
+                );
+            }
+        }
+    }
 
     // Pre-rasterize inline <svg> elements once per relayout
     let mut svgs = HashMap::new();
@@ -1082,10 +1717,13 @@ fn emit_sync(ctx: &EngineContext, emit: &impl Fn(EngineEvent), status: &str) {
         images: tab.images.clone(),
         svg_cache: tab.svg_cache.clone(),
         video_frames: tab.video_frames.clone(),
+        canvas_frames: tab.canvas_frames.clone(),
         scroll_x: tab.scroll_x,
         scroll_y: tab.scroll_y,
         find_matches: tab.find_matches.clone(),
         active_find_index: tab.active_find,
+        selection_rects: tab.selection_rects.clone(),
+        selected_text: tab.selected_text.clone(),
         hover_href: tab.hover_href.clone(),
         dom_summary,
         page_source: tab.raw_html.clone(),
@@ -1221,7 +1859,7 @@ fn builtin_codecs_html(codecs: &MediaCodecSupport) -> String {
 <body style="padding: 32px; font-family: sans-serif;">
   <h1>GStreamer Media Codec Capabilities</h1>
   <p>Live registry probe on this system:</p>
-  <pre style="padding: 16px; border-radius: 8px;">{}</pre>
+  <pre style="padding: 16px; border-radius: 8px; white-space: pre-wrap;">{}</pre>
   <p><a href="borgor://newtab">Back to New Tab</a></p>
 </body>
 </html>"##,
@@ -1242,6 +1880,79 @@ fn error_page_html(url: &str, message: &str) -> String {
 </body>
 </html>"##
     )
+}
+
+pub mod sandbox {
+    use super::*;
+
+    /// Runs an isolated content-process worker reading JSON commands on stdin
+    /// and emitting JSON layout/DOM/title snapshots to stdout (`--sandbox-worker`).
+    pub fn run_sandbox_worker_stdio() -> Result<(), String> {
+        let js_engine = JsEngineOwner::init().ok();
+        let js_runtime = js_engine.as_ref().map(|e| JsRuntimeOwner::new(e.handle()));
+        let mut layout_engine = LayoutEngine::new();
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout();
+
+        for line_res in stdin.lock().lines() {
+            let line = line_res.map_err(|e| format!("sandbox stdin read failed: {e}"))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "quit" || trimmed == "exit" {
+                break;
+            }
+            let req: serde_json::Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(stdout, "{}", serde_json::json!({ "ok": false, "error": e.to_string() }));
+                    let _ = stdout.flush();
+                    continue;
+                }
+            };
+            let html = req
+                .get("html")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<!doctype html><html><body></body></html>");
+            let base_url = req
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("about:blank");
+
+            let mut doc = Document::parse_html(html, base_url);
+            if let Some(ref rt) = js_runtime
+                && let Ok(mut session) = JsSession::new(rt, doc.clone(), true, 1024.0, 720.0, DEFAULT_USER_AGENT)
+            {
+                for sc in doc.collect_scripts() {
+                    if sc.src.is_none() && !sc.inline_code.trim().is_empty() {
+                        let _ = session.evaluate(&sc.inline_code, base_url);
+                    }
+                }
+                session.fire_document_ready();
+                session.pump_due_timers();
+                if let Ok(st) = session.state().lock() {
+                    doc = st.doc.clone();
+                }
+            }
+            let (inline_css, _) = doc.collect_stylesheets();
+            let css_refs: Vec<&str> = inline_css.iter().map(String::as_str).collect();
+            let styled = StyledDocument::compute(&doc, &css_refs, &StyleConfig::default());
+            let layout = layout_engine.compute_layout(&doc, &styled, &HashMap::new(), 1024.0, 720.0);
+            let resp = serde_json::json!({
+                "ok": true,
+                "title": doc.title(),
+                "boxes": layout.boxes.len(),
+                "text_runs": layout.text_runs.len(),
+                "content_height": layout.content_height,
+            });
+            let _ = writeln!(stdout, "{resp}");
+            let _ = stdout.flush();
+        }
+        drop(js_runtime);
+        drop(js_engine);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1303,6 +2014,53 @@ mod tests {
         }
         assert!(got_codecs);
 
+        // Exercise SelectTextRange and CycleFocus
+        backend.send(EngineCommand::SelectTextRange {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 900.0,
+            y1: 400.0,
+        });
+        let mut got_sel = false;
+        for _ in 0..40 {
+            while let Some(evt) = backend.try_recv() {
+                if let EngineEvent::StateSync { snapshot: Some(snap), .. } = evt
+                    && !snap.selected_text.is_empty()
+                {
+                    got_sel = true;
+                }
+            }
+            if got_sel {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_sel);
+
         backend.shutdown();
+    }
+
+    #[test]
+    fn enforces_csp_script_src_rules() {
+        let html = r#"<html><head><meta http-equiv="Content-Security-Policy" content="script-src 'self' https://cdn.example.com"></head><body></body></html>"#;
+        let doc = Document::parse_html(html, "https://app.example.com/index.html");
+        let parsed = parse_csp_script_src(None, &doc);
+        let tokens = parsed.as_deref();
+        assert!(!csp_allows_script(tokens, "https://app.example.com/index.html", None));
+        assert!(csp_allows_script(
+            tokens,
+            "https://app.example.com/index.html",
+            Some("https://app.example.com/app.js"),
+        ));
+        assert!(csp_allows_script(
+            tokens,
+            "https://app.example.com/index.html",
+            Some("https://cdn.example.com/lib.js"),
+        ));
+        assert!(!csp_allows_script(
+            tokens,
+            "https://app.example.com/index.html",
+            Some("https://evil.example.net/x.js"),
+        ));
     }
 }
