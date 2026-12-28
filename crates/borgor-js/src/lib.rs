@@ -17,15 +17,16 @@ use idb::IndexedDbStore;
 use mozjs::context::{JSContext, RawJSContext};
 use mozjs::gc::{Handle, RootedTraceableBox};
 use mozjs::jsapi::JS::{
-    ColumnNumberOneOrigin, CompileJsonModule1 as RawCompileJsonModule1,
-    CompileModule1 as RawCompileModule1, CurrentGlobalOrNull, FinishLoadingImportedModule,
-    FinishLoadingImportedModuleFailed, GetModuleRequestSpecifier, GetModuleRequestType,
-    LoadRequestedModules, ModuleErrorBehaviour, ModuleType, PromiseRejectionHandlingState,
-    SetModuleLoadHook, SetModuleMetadataHook, SetPromiseRejectionTrackerCallback,
-    ThrowOnModuleEvaluationFailure,
+    AddPromiseReactionsIgnoringUnhandledRejection, ColumnNumberOneOrigin,
+    CompileJsonModule1 as RawCompileJsonModule1, CompileModule1 as RawCompileModule1,
+    CurrentGlobalOrNull, FinishLoadingImportedModule, FinishLoadingImportedModuleFailed,
+    GetModuleRequestSpecifier, GetModuleRequestType, LoadRequestedModules, ModuleErrorBehaviour,
+    ModuleType, PromiseRejectionHandlingState, SetModuleLoadHook, SetModuleMetadataHook,
+    SetPromiseRejectionTrackerCallback, ThrowOnModuleEvaluationFailure,
 };
 use mozjs::jsapi::{
-    CallArgs, Heap, JSObject, JSPROP_ENUMERATE, JS_GetScriptFilename, OnNewGlobalHookOption, Value,
+    CallArgs, Heap, JSObject, JSPROP_ENUMERATE, JS_GetFunctionObject, JS_GetScriptFilename,
+    JS_NewFunction, OnNewGlobalHookOption, Value,
 };
 use mozjs::jsval::{BooleanValue, Int32Value, NullValue, ObjectValue, StringValue, UndefinedValue};
 use mozjs::realm::AutoRealm;
@@ -33,8 +34,8 @@ use mozjs::rooted;
 use mozjs::rust::wrappers2::{
     EncodeStringToUTF8, GetWeakMapEntry, IsPromiseObject, JS_ClearPendingException,
     JS_DefineFunction, JS_DefineProperty, JS_GetPendingException, JS_GetProperty,
-    JS_NewGlobalObject, JS_NewPlainObject, JS_NewStringCopyN, JS_SetProperty, ModuleEvaluate,
-    ModuleLink, NewWeakMapObject, SetWeakMapEntry,
+    JS_NewGlobalObject, JS_NewPlainObject, JS_NewStringCopyN, JS_NewUCStringCopyN,
+    JS_SetProperty, ModuleEvaluate, ModuleLink, NewWeakMapObject, SetWeakMapEntry,
 };
 use mozjs::rust::{
     CompileOptionsWrapper, JSEngine, JSEngineHandle, RealmOptions, Runtime, SIMPLE_GLOBAL_CLASS,
@@ -955,7 +956,7 @@ unsafe fn register_module_url(
     unsafe {
         let map_obj = get_or_init_mod_url_map(cx, global);
         rooted!(&in(cx) let map_root = map_obj);
-        let jstr = JS_NewStringCopyN(cx, url.as_ptr() as *const c_char, url.len());
+        let jstr = new_js_string(cx, url);
         rooted!(&in(cx) let key_val = ObjectValue(mod_obj.get()));
         rooted!(&in(cx) let url_val = StringValue(&*jstr));
         let _ = SetWeakMapEntry(cx, map_root.handle(), key_val.handle(), url_val.handle());
@@ -1056,7 +1057,7 @@ unsafe extern "C" fn borgor_module_load_hook(
 
         let Some(dep_src) = resolve_module_source(&resolved_url) else {
             let msg = format!("Failed loading module '{spec}' ({resolved_url})");
-            let jstr = JS_NewStringCopyN(&mut cx, msg.as_ptr() as *const c_char, msg.len());
+            let jstr = new_js_string(&mut cx, &msg);
             rooted!(&in(&cx) let err_val = StringValue(&*jstr));
             return FinishLoadingImportedModuleFailed(raw_cx, payload, err_val.handle().into());
         };
@@ -1079,7 +1080,7 @@ unsafe extern "C" fn borgor_module_load_hook(
 
         if compiled.is_null() {
             let msg = take_pending_exception(&mut cx);
-            let jstr = JS_NewStringCopyN(&mut cx, msg.as_ptr() as *const c_char, msg.len());
+            let jstr = new_js_string(&mut cx, &msg);
             rooted!(&in(&cx) let err_val = StringValue(&*jstr));
             return FinishLoadingImportedModuleFailed(raw_cx, payload, err_val.handle().into());
         }
@@ -1104,14 +1105,14 @@ unsafe extern "C" fn borgor_module_load_hook(
             if !started {
                 let _ = MOD_LOAD_STACK.with(|s| s.borrow_mut().pop());
                 let msg = take_pending_exception(&mut cx);
-                let jstr = JS_NewStringCopyN(&mut cx, msg.as_ptr() as *const c_char, msg.len());
+                let jstr = new_js_string(&mut cx, &msg);
                 rooted!(&in(&cx) let err_val = StringValue(&*jstr));
                 return FinishLoadingImportedModuleFailed(raw_cx, payload, err_val.handle().into());
             }
             let (_, rej_msg) = MOD_LOAD_STACK
                 .with(|s| s.borrow_mut().pop().unwrap_or((false, None)));
             if let Some(msg) = rej_msg {
-                let jstr = JS_NewStringCopyN(&mut cx, msg.as_ptr() as *const c_char, msg.len());
+                let jstr = new_js_string(&mut cx, &msg);
                 rooted!(&in(&cx) let err_val = StringValue(&*jstr));
                 return FinishLoadingImportedModuleFailed(raw_cx, payload, err_val.handle().into());
             }
@@ -1156,7 +1157,7 @@ unsafe extern "C" fn borgor_module_metadata_hook(
         if resolved.is_empty() {
             resolved = with_active_state(|st| st.doc.base_url.clone()).unwrap_or_default();
         }
-        let jstr = JS_NewStringCopyN(&mut cx, resolved.as_ptr() as *const c_char, resolved.len());
+        let jstr = new_js_string(&mut cx, &resolved);
         rooted!(&in(&cx) let url_val = StringValue(&*jstr));
         rooted!(&in(&cx) let meta_root = meta_object.get());
         JS_DefineProperty(
@@ -1169,20 +1170,135 @@ unsafe extern "C" fn borgor_module_metadata_hook(
     }
 }
 
+unsafe extern "C" fn log_unhandled_rejection_cb(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let msg = if args.argc_ > 0 {
+        let h = unsafe { Handle::from_raw(args.get(0)) };
+        let base = unsafe { js_value_to_string(&mut cx, h) };
+        if h.get().is_object() {
+            rooted!(&in(&cx) let obj = h.get().to_object());
+            rooted!(&in(&cx) let mut stack_val = UndefinedValue());
+            let mut stack_str = String::new();
+            unsafe {
+                if JS_GetProperty(
+                    &mut cx,
+                    obj.handle(),
+                    c"stack".as_ptr(),
+                    stack_val.handle_mut(),
+                )
+                    && !stack_val.get().is_undefined()
+                    && !stack_val.get().is_null()
+                {
+                    stack_str = js_value_to_string(&mut cx, stack_val.handle());
+                }
+            }
+            if stack_str.trim().is_empty() {
+                base
+            } else {
+                format!("{base}\n{stack_str}")
+            }
+        } else {
+            base
+        }
+    } else {
+        "(empty rejection)".to_string()
+    };
+    with_active_state(|st| {
+        st.console_logs.push(ConsoleEntry {
+            level: ConsoleLevel::Warn,
+            message: format!("Unhandled promise rejection: {msg}"),
+        });
+    });
+    args.rval().set(UndefinedValue());
+    true
+}
+
 unsafe extern "C" fn borgor_rejection_tracker(
-    _raw_cx: *mut RawJSContext,
+    raw_cx: *mut RawJSContext,
     _muted_errors: bool,
-    _promise: mozjs::jsapi::JS::HandleObject,
+    promise: mozjs::jsapi::JS::HandleObject,
     state: PromiseRejectionHandlingState,
     _data: *mut std::ffi::c_void,
 ) {
     if state == PromiseRejectionHandlingState::Unhandled {
-        with_active_state(|st| {
-            st.console_logs.push(ConsoleEntry {
-                level: ConsoleLevel::Warn,
-                message: "Unhandled promise rejection".to_string(),
+        let Some(nn) = NonNull::new(raw_cx) else {
+            return;
+        };
+        let mut logged_reaction = false;
+        if !promise.get().is_null() {
+            let cx = unsafe { JSContext::from_ptr(nn) };
+            let _ar = if unsafe { CurrentGlobalOrNull(raw_cx) }.is_null() {
+                None
+            } else {
+                Some(())
+            };
+            if _ar.is_some() {
+                unsafe {
+                    rooted!(&in(&cx) let prom_root = promise.get());
+                    let fun = JS_NewFunction(
+                        raw_cx,
+                        Some(log_unhandled_rejection_cb),
+                        1,
+                        0,
+                        c"borgorLogRejection".as_ptr(),
+                    );
+                    if !fun.is_null() {
+                        rooted!(&in(&cx) let fun_obj = JS_GetFunctionObject(fun));
+                        rooted!(&in(&cx) let null_obj = ptr::null_mut::<JSObject>());
+                        if AddPromiseReactionsIgnoringUnhandledRejection(
+                            raw_cx,
+                            prom_root.handle().into(),
+                            null_obj.handle().into(),
+                            fun_obj.handle().into(),
+                        ) {
+                            logged_reaction = true;
+                        }
+                        JS_ClearPendingException(&cx);
+                    }
+                }
+            } else if let Some(prom_nn) = NonNull::new(promise.get()) {
+                // Enter the promise object's realm when no active global is set.
+                let mut cx2 = unsafe { JSContext::from_ptr(nn) };
+                let mut ar = AutoRealm::new(&mut cx2, prom_nn);
+                unsafe {
+                    let raw2 = ar.raw_cx();
+                    let fun = JS_NewFunction(
+                        raw2,
+                        Some(log_unhandled_rejection_cb),
+                        1,
+                        0,
+                        c"borgorLogRejection".as_ptr(),
+                    );
+                    if !fun.is_null() {
+                        rooted!(&in(&ar) let fun_obj = JS_GetFunctionObject(fun));
+                        rooted!(&in(&ar) let null_obj = ptr::null_mut::<JSObject>());
+                        rooted!(&in(&ar) let p2 = promise.get());
+                        if AddPromiseReactionsIgnoringUnhandledRejection(
+                            raw2,
+                            p2.handle().into(),
+                            null_obj.handle().into(),
+                            fun_obj.handle().into(),
+                        ) {
+                            logged_reaction = true;
+                        }
+                        JS_ClearPendingException(&ar);
+                    }
+                }
+            }
+        }
+        if !logged_reaction {
+            with_active_state(|st| {
+                st.console_logs.push(ConsoleEntry {
+                    level: ConsoleLevel::Warn,
+                    message: "Unhandled promise rejection".to_string(),
+                });
             });
-        });
+        }
     }
 }
 
@@ -1217,8 +1333,17 @@ unsafe fn js_value_to_string(cx: &mut JSContext, val: Handle<'_, Value>) -> Stri
     out
 }
 
+unsafe fn new_js_string(cx: &mut JSContext, s: &str) -> *mut mozjs::jsapi::JSString {
+    if s.is_ascii() {
+        unsafe { JS_NewStringCopyN(cx, s.as_ptr() as *const c_char, s.len()) }
+    } else {
+        let utf16: Vec<u16> = s.encode_utf16().collect();
+        unsafe { JS_NewUCStringCopyN(cx, utf16.as_ptr(), utf16.len()) }
+    }
+}
+
 unsafe fn set_return_str(cx: &mut JSContext, args: &CallArgs, s: &str) {
-    let jstr = unsafe { JS_NewStringCopyN(cx, s.as_ptr() as *const c_char, s.len()) };
+    let jstr = unsafe { new_js_string(cx, s) };
     if jstr.is_null() {
         args.rval().set(NullValue());
     } else {

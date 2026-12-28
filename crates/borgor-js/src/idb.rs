@@ -39,7 +39,7 @@ impl IndexedDbStore {
                 .file_path(origin, db_name)
                 .and_then(|p| fs::read_to_string(p).ok())
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .unwrap_or_else(|| serde_json::json!({ "version": 1, "stores": {} }));
+                .unwrap_or_else(|| serde_json::json!({ "version": 0, "stores": {} }));
             self.dbs.insert(key.clone(), loaded);
         }
         self.dbs.get_mut(&key).unwrap()
@@ -127,9 +127,11 @@ impl IndexedDbStore {
                     .get("stores")
                     .and_then(|s| s.get(store_name))
                     .and_then(|st| st.get(key))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                serde_json::json!({ "ok": true, "value": found }).to_string()
+                    .cloned();
+                match found {
+                    Some(v) => serde_json::json!({ "ok": true, "value": v }).to_string(),
+                    None => r#"{"ok":true}"#.to_string(),
+                }
             }
             "getAll" => {
                 let db = self.load_db(origin, db_name);
@@ -140,6 +142,26 @@ impl IndexedDbStore {
                     .map(|m| m.values().cloned().collect())
                     .unwrap_or_default();
                 serde_json::json!({ "ok": true, "values": list }).to_string()
+            }
+            "getAllKeys" => {
+                let db = self.load_db(origin, db_name);
+                let list: Vec<Value> = db
+                    .get("stores")
+                    .and_then(|s| s.get(store_name))
+                    .and_then(|st| st.as_object())
+                    .map(|m| m.keys().cloned().map(Value::String).collect())
+                    .unwrap_or_default();
+                serde_json::json!({ "ok": true, "values": list }).to_string()
+            }
+            "count" => {
+                let db = self.load_db(origin, db_name);
+                let cnt = db
+                    .get("stores")
+                    .and_then(|s| s.get(store_name))
+                    .and_then(|st| st.as_object())
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                serde_json::json!({ "ok": true, "value": cnt }).to_string()
             }
             "delete" => {
                 let db = self.load_db(origin, db_name);

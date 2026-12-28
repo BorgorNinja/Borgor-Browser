@@ -525,7 +525,7 @@ fn build_taffy_element(
     }
     let link_href = resolve_element_href(doc, el_id, inherited_href);
 
-    if is_replaced_or_form(el.tag_name.as_str()) {
+    if is_replaced_or_form(doc, el_id, el.tag_name.as_str()) {
         return Some(build_replaced_taffy_node(
             doc,
             styled,
@@ -683,7 +683,7 @@ fn build_taffy_element(
                     && cstyle.float_side() == taffy::Float::None
                     && cstyle.is_inline()
                     && !cstyle.is_inline_block()
-                    && !is_replaced_or_form(cel.tag_name.as_str())
+                    && !is_replaced_or_form(doc, child_id, cel.tag_name.as_str())
                     && !has_non_inline_descendant(doc, styled, child_id);
 
                 if treat_as_inline_text {
@@ -1116,7 +1116,7 @@ fn has_non_inline_descendant(doc: &Document, styled: &StyledDocument, node_id: N
             if cel.tag_name == "br" || cel.tag_name == "noscript" {
                 continue;
             }
-            if is_replaced_or_form(cel.tag_name.as_str()) {
+            if is_replaced_or_form(doc, cid, cel.tag_name.as_str()) {
                 return true;
             }
             if let Some(cs) = styled.get(cid) {
@@ -1178,10 +1178,17 @@ fn collect_inline_element_spans(
     }
 }
 
-fn is_replaced_or_form(tag: &str) -> bool {
+fn is_replaced_or_form(doc: &Document, el_id: NodeId, tag: &str) -> bool {
+    if tag == "button" {
+        return !doc
+            .node(el_id)
+            .children
+            .iter()
+            .any(|&cid| matches!(doc.node(cid).kind, NodeKind::Element(_)));
+    }
     matches!(
         tag,
-        "img" | "svg" | "video" | "audio" | "canvas" | "input" | "textarea" | "button" | "select" | "hr"
+        "img" | "svg" | "video" | "audio" | "canvas" | "input" | "textarea" | "select" | "hr"
     )
 }
 
@@ -1327,13 +1334,25 @@ fn build_replaced_taffy_node(
                 || (el.tag_name == "input"
                     && matches!(input_type.as_str(), "submit" | "button" | "reset"))
             {
-                let label = if value.is_empty() { "Submit" } else { value.as_str() };
-                let mut builder =
-                    layout_cx.ranged_builder(font_cx, label, 1.0, false);
-                builder.push_default(StyleProperty::FontSize(style_ref.font_size_px()));
-                let mut layout = builder.build(label);
-                layout.break_all_lines(None);
-                ((layout.width() + 24.0).max(56.0), (layout.height() + 12.0).max(30.0))
+                let label = if !value.is_empty() {
+                    value.as_str()
+                } else if el.tag_name == "input" && input_type == "submit" {
+                    "Submit"
+                } else if el.tag_name == "input" && input_type == "reset" {
+                    "Reset"
+                } else {
+                    ""
+                };
+                if label.is_empty() {
+                    (28.0, 28.0)
+                } else {
+                    let mut builder =
+                        layout_cx.ranged_builder(font_cx, label, 1.0, false);
+                    builder.push_default(StyleProperty::FontSize(style_ref.font_size_px()));
+                    let mut layout = builder.build(label);
+                    layout.break_all_lines(None);
+                    ((layout.width() + 24.0).max(56.0), (layout.height() + 12.0).max(30.0))
+                }
             } else if el.tag_name == "input" && input_type == "hidden" {
                 taffy_style.display = taffy::Display::None;
                 (0.0, 0.0)
@@ -1733,7 +1752,7 @@ fn collect_layout_results(
         && let Some(nstyle) = styled.get(*dom_id)
     {
         is_fixed |= nstyle.is_fixed();
-        is_hidden |= nstyle.visibility_hidden();
+        is_hidden = nstyle.visibility_hidden();
         self_overflow_hidden = nstyle.overflow_hidden();
         let own_z = nstyle.z_index();
         if own_z != 0 {
@@ -1843,8 +1862,12 @@ fn collect_layout_results(
                                     value.clone()
                                 };
                                 (txt, false)
-                            } else if is_button {
+                            } else if tag == "input" && input_type == "submit" {
                                 ("Submit".to_string(), false)
+                            } else if tag == "input" && input_type == "reset" {
+                                ("Reset".to_string(), false)
+                            } else if is_button {
+                                (String::new(), false)
                             } else if !placeholder.is_empty() {
                                 (placeholder.clone(), true)
                             } else {

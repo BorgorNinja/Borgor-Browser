@@ -1579,8 +1579,17 @@ fn load_html_document_into_tab(
                         .and_then(|b| b.join(req_url).ok())
                         .map(|u| u.to_string())
                         .unwrap_or_else(|| req_url.to_string());
+                    let mut req_headers = headers.to_vec();
+                    if let Some(ref po) = page_origin
+                        && let Ok(tu) = Url::parse(&target_u)
+                        && matches!(tu.scheme(), "http" | "https")
+                        && tu.origin() != *po
+                        && !req_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("origin"))
+                    {
+                        req_headers.push(("Origin".to_string(), po.ascii_serialization()));
+                    }
                     let res = net_clone
-                        .request_with_options(method, &target_u, headers, body)
+                        .request_with_options(method, &target_u, &req_headers, body)
                         .map_err(|e| e.to_string())?;
                     if let Some(ref po) = page_origin
                         && let Ok(fu) = Url::parse(&res.final_url)
@@ -1836,7 +1845,7 @@ fn fetch_css_with_imports(
 }
 
 fn execute_pending_dom_scripts(ctx: &mut EngineContext, idx: usize) {
-    for _wave in 0..2 {
+    for _wave in 0..4 {
         let (pending_scripts, csp_scripts, page_url, nonces) = {
             let tab = &mut ctx.tabs[idx];
             let Some(ref js) = tab.js else {
@@ -1910,7 +1919,7 @@ fn execute_pending_dom_scripts(ctx: &mut EngineContext, idx: usize) {
         for sc in pending_scripts {
             let nonce = nonces.get(&sc.node_id).and_then(|n| n.as_deref());
             if let Some(src_url) = sc.src {
-                if csp_allows_script_with_nonce(
+                let loaded_ok = if csp_allows_script_with_nonce(
                     csp_scripts.as_deref(),
                     &page_url,
                     Some(&src_url),
@@ -1918,12 +1927,16 @@ fn execute_pending_dom_scripts(ctx: &mut EngineContext, idx: usize) {
                     true,
                 ) && let Some(code) = tab.fetched_scripts.get(&src_url)
                 {
-                    if sc.is_module {
-                        let _ = js.evaluate_module(code, &src_url, &mod_resolver);
+                    let res = if sc.is_module {
+                        js.evaluate_module(code, &src_url, &mod_resolver)
                     } else {
-                        let _ = js.evaluate(code, &src_url);
-                    }
-                }
+                        js.evaluate(code, &src_url)
+                    };
+                    res.is_ok()
+                } else {
+                    false
+                };
+                js.dispatch_node_event(sc.node_id, if loaded_ok { "load" } else { "error" });
             } else if !sc.inline_code.trim().is_empty()
                 && csp_allows_script_with_nonce(csp_scripts.as_deref(), &page_url, None, nonce, true)
             {

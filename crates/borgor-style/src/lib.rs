@@ -1137,6 +1137,9 @@ fn compute_element_state(doc: &Document, id: NodeId, config: &StyleConfig) -> El
     let Some(el) = doc.node(id).as_element() else {
         return state;
     };
+    if !el.tag_name.contains('-') {
+        state |= ElementState::DEFINED;
+    }
     if (el.tag_name == "a" || el.tag_name == "area") && el.get_attr("href").is_some() {
         state |= ElementState::UNVISITED;
     }
