@@ -31,6 +31,13 @@ impl LayoutRect {
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
     }
+
+    pub fn intersects(&self, other: LayoutRect) -> bool {
+        self.x < other.x + other.width
+            && self.x + self.width > other.x
+            && self.y < other.y + other.height
+            && self.y + self.height > other.y
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +67,9 @@ pub struct PositionedTextRun {
     pub underline: bool,
     pub strikethrough: bool,
     pub is_fixed: bool,
+    pub z_index: i32,
+    pub paint_order: u32,
+    pub clip_rect: Option<LayoutRect>,
     pub glyphs: Vec<PositionedGlyph>,
     pub link_href: Option<String>,
 }
@@ -109,8 +119,10 @@ pub struct LayoutBox {
     pub box_shadows: Vec<ResolvedShadow>,
     pub opacity: f32,
     pub overflow_hidden: bool,
+    pub clip_rect: Option<LayoutRect>,
     pub is_fixed: bool,
     pub z_index: i32,
+    pub paint_order: u32,
     pub link_href: Option<String>,
     pub kind: LayoutBoxKind,
 }
@@ -275,6 +287,7 @@ impl LayoutEngine {
         };
         let mut font_map: HashMap<(u64, u32), usize> = HashMap::new();
 
+        let mut next_order = 0u32;
         collect_layout_results(
             doc,
             &taffy,
@@ -283,17 +296,18 @@ impl LayoutEngine {
             0.0,
             false,
             false,
+            0,
             None,
             styled,
             &mut self.font_cx,
             &mut self.layout_cx,
             &mut font_map,
+            &mut next_order,
             &mut out,
         );
 
-        // Sort boxes by (z_index, original paint order index) stably
-        // Vec::sort_by_key on Rust preserves relative order for equal keys.
-        out.boxes.sort_by_key(|b| b.z_index);
+        out.boxes.sort_by_key(|b| (b.z_index, b.paint_order));
+        out.text_runs.sort_by_key(|t| (t.z_index, t.paint_order));
 
         let mut max_w = vw;
         let mut max_h = vh;
@@ -530,28 +544,81 @@ fn build_taffy_element(
         taffy_style.size.width = taffy::Dimension::percent(1.0);
     }
 
+    if style_ref.is_table() {
+        return build_taffy_table(
+            doc,
+            styled,
+            media_sizes,
+            el_id,
+            style_ref,
+            taffy_style,
+            link_href,
+            taffy,
+            font_cx,
+            layout_cx,
+        );
+    }
+
     let is_flex_or_grid = matches!(
         taffy_style.display,
         taffy::Display::Flex | taffy::Display::Grid | taffy::Display::GridLanes
     );
 
-    let mut child_nodes = Vec::new();
-    if style_ref.is_list_item() {
-        // Prepend list marker span if desired inside flex row, or keep simple block flow
-    }
-
+    let mut built_blocks: Vec<(taffy::NodeId, taffy::Float, taffy::Clear)> = Vec::new();
     let mut inline_buf = InlineAccumulator::new(style_ref);
+    let mut inline_row_items: Vec<taffy::NodeId> = Vec::new();
 
-    let flush_inline = |buf: &mut InlineAccumulator,
-                        children: &mut Vec<taffy::NodeId>,
-                        taffy: &mut TaffyTree<LayoutNodeContext>| {
+    let flush_inline_to_row = |buf: &mut InlineAccumulator,
+                               row_items: &mut Vec<taffy::NodeId>,
+                               taffy: &mut TaffyTree<LayoutNodeContext>,
+                               trim_blank: bool| {
         if let Some(para) = buf.take_paragraph() {
+            if trim_blank && para.text.trim().is_empty() {
+                return;
+            }
             let pstyle = taffy::Style {
                 display: taffy::Display::Block,
+                flex_shrink: 1.0,
                 ..Default::default()
             };
             if let Ok(leaf) = taffy.new_leaf_with_context(pstyle, LayoutNodeContext::InlineText(para)) {
-                children.push(leaf);
+                row_items.push(leaf);
+            }
+        }
+    };
+
+    let flush_inline_row = |buf: &mut InlineAccumulator,
+                            row_items: &mut Vec<taffy::NodeId>,
+                            blocks: &mut Vec<(taffy::NodeId, taffy::Float, taffy::Clear)>,
+                            taffy: &mut TaffyTree<LayoutNodeContext>| {
+        if row_items.is_empty() {
+            if let Some(para) = buf.take_paragraph() {
+                let pstyle = taffy::Style {
+                    display: taffy::Display::Block,
+                    ..Default::default()
+                };
+                if let Ok(leaf) =
+                    taffy.new_leaf_with_context(pstyle, LayoutNodeContext::InlineText(para))
+                {
+                    blocks.push((leaf, taffy::Float::None, taffy::Clear::None));
+                }
+            }
+            return;
+        }
+        flush_inline_to_row(buf, row_items, taffy, true);
+        if row_items.len() == 1 {
+            blocks.push((row_items.remove(0), taffy::Float::None, taffy::Clear::None));
+        } else {
+            let row_style = taffy::Style {
+                display: taffy::Display::Flex,
+                flex_direction: taffy::FlexDirection::Row,
+                flex_wrap: taffy::FlexWrap::Wrap,
+                align_items: taffy::AlignItems::CENTER,
+                ..Default::default()
+            };
+            let items = std::mem::take(row_items);
+            if let Ok(row_nid) = taffy.new_with_children(row_style, &items) {
+                blocks.push((row_nid, taffy::Float::None, taffy::Clear::None));
             }
         }
     };
@@ -561,7 +628,10 @@ fn build_taffy_element(
         match &doc.node(child_id).kind {
             NodeKind::Text(raw_text) => {
                 let p_style = styled.get(effective_parent_style).unwrap_or(style_ref);
-                if p_style.visibility_hidden() {
+                if p_style.visibility_hidden()
+                    || p_style.font_size_raw_px() <= 0.5
+                    || p_style.is_visually_clipped()
+                {
                     continue;
                 }
                 let processed = process_text_for_style(raw_text, p_style);
@@ -580,7 +650,7 @@ fn build_taffy_element(
                             LayoutNodeContext::InlineText(para),
                         )
                     {
-                        child_nodes.push(leaf);
+                        built_blocks.push((leaf, taffy::Float::None, taffy::Clear::None));
                     }
                 } else {
                     inline_buf.push_text(&processed, el_id, p_style, link_href.as_deref());
@@ -600,12 +670,17 @@ fn build_taffy_element(
 
                 if cel.tag_name == "br" {
                     if !is_flex_or_grid {
-                        inline_buf.push_text("\n", child_id, cstyle, child_href.as_deref());
+                        if !inline_row_items.is_empty() {
+                            flush_inline_row(&mut inline_buf, &mut inline_row_items, &mut built_blocks, taffy);
+                        } else {
+                            inline_buf.push_text("\n", child_id, cstyle, child_href.as_deref());
+                        }
                     }
                     continue;
                 }
 
                 let treat_as_inline_text = !is_flex_or_grid
+                    && cstyle.float_side() == taffy::Float::None
                     && cstyle.is_inline()
                     && !cstyle.is_inline_block()
                     && !is_replaced_or_form(cel.tag_name.as_str())
@@ -619,8 +694,11 @@ fn build_taffy_element(
                         child_href.as_deref(),
                         &mut inline_buf,
                     );
-                } else {
-                    flush_inline(&mut inline_buf, &mut child_nodes, taffy);
+                } else if !is_flex_or_grid
+                    && cstyle.float_side() == taffy::Float::None
+                    && (cstyle.is_inline_block() || cstyle.is_inline())
+                {
+                    flush_inline_to_row(&mut inline_buf, &mut inline_row_items, taffy, true);
                     if let Some(cid) = build_taffy_element(
                         doc,
                         styled,
@@ -631,14 +709,36 @@ fn build_taffy_element(
                         font_cx,
                         layout_cx,
                     ) {
-                        child_nodes.push(cid);
+                        inline_row_items.push(cid);
+                    }
+                } else {
+                    flush_inline_row(&mut inline_buf, &mut inline_row_items, &mut built_blocks, taffy);
+                    if let Some(cid) = build_taffy_element(
+                        doc,
+                        styled,
+                        media_sizes,
+                        child_id,
+                        link_href.as_deref(),
+                        taffy,
+                        font_cx,
+                        layout_cx,
+                    ) {
+                        built_blocks.push((cid, cstyle.float_side(), cstyle.clear_side()));
                     }
                 }
             }
             _ => {}
         }
     }
-    flush_inline(&mut inline_buf, &mut child_nodes, taffy);
+    flush_inline_row(&mut inline_buf, &mut inline_row_items, &mut built_blocks, taffy);
+
+    let child_nodes = if !is_flex_or_grid
+        && built_blocks.iter().any(|(_, fl, _)| *fl != taffy::Float::None)
+    {
+        wrap_float_blocks(built_blocks, taffy)
+    } else {
+        built_blocks.into_iter().map(|(id, _, _)| id).collect()
+    };
 
     let ctx = LayoutNodeContext::Element {
         dom_id: el_id,
@@ -651,6 +751,345 @@ fn build_taffy_element(
     taffy.new_with_children(taffy_style, &child_nodes).ok().inspect(|&nid| {
         let _ = taffy.set_node_context(nid, Some(ctx));
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_taffy_table(
+    doc: &Document,
+    styled: &StyledDocument,
+    media_sizes: &HashMap<String, (f32, f32)>,
+    el_id: NodeId,
+    _style_ref: &ResolvedNodeStyle,
+    mut taffy_style: taffy::Style<String>,
+    link_href: Option<String>,
+    taffy: &mut TaffyTree<LayoutNodeContext>,
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> Option<taffy::NodeId> {
+    let mut raw_rows: Vec<(Option<NodeId>, Vec<NodeId>)> = Vec::new();
+    let mut orphan_cells: Vec<NodeId> = Vec::new();
+
+    let push_row_group = |group_id: NodeId,
+                          raw_rows: &mut Vec<(Option<NodeId>, Vec<NodeId>)>,
+                          orphan_cells: &mut Vec<NodeId>| {
+        for &cid in &doc.node(group_id).children {
+            let Some(cel) = doc.node(cid).as_element() else {
+                continue;
+            };
+            let Some(cstyle) = styled.get(cid) else {
+                continue;
+            };
+            if cstyle.is_display_none() || cel.tag_name == "noscript" {
+                continue;
+            }
+            if cstyle.is_table_row() || cel.tag_name == "tr" {
+                let mut cells = Vec::new();
+                for &cell_id in &doc.node(cid).children {
+                    if let Some(cell_el) = doc.node(cell_id).as_element()
+                        && cell_el.tag_name != "noscript"
+                        && styled.get(cell_id).is_some_and(|s| !s.is_display_none())
+                    {
+                        cells.push(cell_id);
+                    }
+                }
+                raw_rows.push((Some(cid), cells));
+            } else if cstyle.is_table_cell() || matches!(cel.tag_name.as_str(), "td" | "th") {
+                orphan_cells.push(cid);
+            }
+        }
+    };
+
+    for &cid in &doc.node(el_id).children {
+        let Some(cel) = doc.node(cid).as_element() else {
+            continue;
+        };
+        let Some(cstyle) = styled.get(cid) else {
+            continue;
+        };
+        if cstyle.is_display_none() || cel.tag_name == "noscript" {
+            continue;
+        }
+        if cstyle.is_table_row_group() || matches!(cel.tag_name.as_str(), "thead" | "tbody" | "tfoot") {
+            push_row_group(cid, &mut raw_rows, &mut orphan_cells);
+        } else if cstyle.is_table_row() || cel.tag_name == "tr" {
+            let mut cells = Vec::new();
+            for &cell_id in &doc.node(cid).children {
+                if let Some(cell_el) = doc.node(cell_id).as_element()
+                    && cell_el.tag_name != "noscript"
+                    && styled.get(cell_id).is_some_and(|s| !s.is_display_none())
+                {
+                    cells.push(cell_id);
+                }
+            }
+            raw_rows.push((Some(cid), cells));
+        } else if cstyle.is_table_cell() || matches!(cel.tag_name.as_str(), "td" | "th") {
+            orphan_cells.push(cid);
+        }
+    }
+    if !orphan_cells.is_empty() {
+        raw_rows.push((None, orphan_cells));
+    }
+
+    let mut occupied: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let mut max_cols = 1usize;
+    struct PlacedCell {
+        dom_id: NodeId,
+        row: usize,
+        col: usize,
+        rowspan: usize,
+        colspan: usize,
+    }
+    let mut placed_rows: Vec<(Option<NodeId>, usize, Vec<PlacedCell>)> = Vec::with_capacity(raw_rows.len());
+
+    for (r_idx, (tr_opt, cells)) in raw_rows.into_iter().enumerate() {
+        let mut row_cells = Vec::with_capacity(cells.len());
+        let mut c_cursor = 0usize;
+        for cell_id in cells {
+            while occupied.contains(&(r_idx, c_cursor)) {
+                c_cursor += 1;
+            }
+            let el = doc.node(cell_id).as_element();
+            let colspan = el
+                .and_then(|e| e.get_attr("colspan"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 32);
+            let rowspan = el
+                .and_then(|e| e.get_attr("rowspan"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 64);
+            for dr in 0..rowspan {
+                for dc in 0..colspan {
+                    occupied.insert((r_idx + dr, c_cursor + dc));
+                }
+            }
+            max_cols = max_cols.max(c_cursor + colspan);
+            row_cells.push(PlacedCell {
+                dom_id: cell_id,
+                row: r_idx,
+                col: c_cursor,
+                rowspan,
+                colspan,
+            });
+            c_cursor += colspan;
+        }
+        placed_rows.push((tr_opt, r_idx, row_cells));
+    }
+
+    taffy_style.display = taffy::Display::Grid;
+    taffy_style.grid_template_columns = vec![taffy::TrackSizingFunction::AUTO.into(); max_cols];
+    taffy_style.grid_template_rows = Vec::new();
+    taffy_style.grid_auto_flow = taffy::GridAutoFlow::Row;
+
+    let mut child_nodes = Vec::new();
+    for (tr_opt, r_idx, row_cells) in placed_rows {
+        if let Some(tr_id) = tr_opt
+            && let Some(tr_style) = styled.get(tr_id)
+        {
+            let has_tr_visual = !tr_style.background_color().is_transparent()
+                || tr_style.border_widths().iter().any(|&w| w > 0.0)
+                || tr_style.background_linear_gradient().is_some();
+            if has_tr_visual {
+                let mut bg_style = atom_style_to_taffy_style(&tr_style.taffy);
+                bg_style.display = taffy::Display::Block;
+                bg_style.grid_row = taffy::Line {
+                    start: taffy::GridPlacement::Line(((r_idx + 1) as i16).into()),
+                    end: taffy::GridPlacement::Span(1),
+                };
+                bg_style.grid_column = taffy::Line {
+                    start: taffy::GridPlacement::Line(1i16.into()),
+                    end: taffy::GridPlacement::Line(((max_cols + 1) as i16).into()),
+                };
+                let tr_ctx = LayoutNodeContext::Element {
+                    dom_id: tr_id,
+                    kind: LayoutBoxKind::Container,
+                    link_href: resolve_element_href(doc, tr_id, link_href.as_deref()),
+                    intrinsic_size: None,
+                    aspect_ratio: None,
+                };
+                if let Ok(tr_nid) = taffy.new_leaf_with_context(bg_style, tr_ctx) {
+                    child_nodes.push(tr_nid);
+                }
+            }
+        }
+
+        let cell_parent_href = tr_opt
+            .and_then(|tr_id| resolve_element_href(doc, tr_id, link_href.as_deref()))
+            .or_else(|| link_href.clone());
+        for pc in row_cells {
+            if let Some(cid) = build_taffy_element(
+                doc,
+                styled,
+                media_sizes,
+                pc.dom_id,
+                cell_parent_href.as_deref(),
+                taffy,
+                font_cx,
+                layout_cx,
+            ) && let Ok(cur) = taffy.style(cid).cloned()
+            {
+                let mut next = cur;
+                next.grid_row = taffy::Line {
+                    start: taffy::GridPlacement::Line(((pc.row + 1) as i16).into()),
+                    end: taffy::GridPlacement::Span(pc.rowspan as u16),
+                };
+                next.grid_column = taffy::Line {
+                    start: taffy::GridPlacement::Line(((pc.col + 1) as i16).into()),
+                    end: taffy::GridPlacement::Span(pc.colspan as u16),
+                };
+                let _ = taffy.set_style(cid, next);
+                child_nodes.push(cid);
+            }
+        }
+    }
+
+    let ctx = LayoutNodeContext::Element {
+        dom_id: el_id,
+        kind: LayoutBoxKind::Container,
+        link_href,
+        intrinsic_size: None,
+        aspect_ratio: None,
+    };
+    taffy.new_with_children(taffy_style, &child_nodes).ok().inspect(|&nid| {
+        let _ = taffy.set_node_context(nid, Some(ctx));
+    })
+}
+
+fn wrap_float_blocks(
+    blocks: Vec<(taffy::NodeId, taffy::Float, taffy::Clear)>,
+    taffy: &mut TaffyTree<LayoutNodeContext>,
+) -> Vec<taffy::NodeId> {
+    let mut out = Vec::new();
+    let mut left_floats: Vec<taffy::NodeId> = Vec::new();
+    let mut right_floats: Vec<taffy::NodeId> = Vec::new();
+    let mut flow_nodes: Vec<taffy::NodeId> = Vec::new();
+
+    let flush_group = |left: &mut Vec<taffy::NodeId>,
+                       right: &mut Vec<taffy::NodeId>,
+                       flow: &mut Vec<taffy::NodeId>,
+                       out: &mut Vec<taffy::NodeId>,
+                       taffy: &mut TaffyTree<LayoutNodeContext>| {
+        if left.is_empty() && right.is_empty() {
+            out.append(flow);
+            return;
+        }
+        let mut row_children = Vec::new();
+        for &id in left.iter().chain(right.iter()).chain(flow.iter()) {
+            if let Ok(mut st) = taffy.style(id).cloned() {
+                st.float = taffy::Float::None;
+                st.clear = taffy::Clear::None;
+                let _ = taffy.set_style(id, st);
+            }
+        }
+        if !left.is_empty() {
+            let l_items = std::mem::take(left);
+            if l_items.len() == 1 {
+                row_children.push(l_items[0]);
+            } else if let Ok(col) = taffy.new_with_children(
+                taffy::Style {
+                    display: taffy::Display::Flex,
+                    flex_direction: taffy::FlexDirection::Column,
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                },
+                &l_items,
+            ) {
+                row_children.push(col);
+            }
+        }
+        if !flow.is_empty() {
+            let f_items = std::mem::take(flow);
+            if let Ok(col) = taffy.new_with_children(
+                taffy::Style {
+                    display: taffy::Display::Flex,
+                    flex_direction: taffy::FlexDirection::Column,
+                    flex_grow: 1.0,
+                    flex_shrink: 1.0,
+                    min_size: taffy::Size {
+                        width: taffy::LengthPercentageAuto::length(0.0),
+                        height: taffy::LengthPercentageAuto::AUTO,
+                    },
+                    ..Default::default()
+                },
+                &f_items,
+            ) {
+                row_children.push(col);
+            }
+        }
+        if !right.is_empty() {
+            let r_items = std::mem::take(right);
+            let auto_left = row_children.is_empty() || r_items.len() == 1 && flow.is_empty();
+            if r_items.len() == 1 {
+                if let Ok(mut st) = taffy.style(r_items[0]).cloned() {
+                    if row_children.is_empty() {
+                        st.margin.left = taffy::LengthPercentageAuto::AUTO;
+                    }
+                    st.flex_shrink = 0.0;
+                    let _ = taffy.set_style(r_items[0], st);
+                }
+                row_children.push(r_items[0]);
+            } else if let Ok(col) = taffy.new_with_children(
+                taffy::Style {
+                    display: taffy::Display::Flex,
+                    flex_direction: taffy::FlexDirection::Column,
+                    flex_shrink: 0.0,
+                    margin: taffy::Rect {
+                        left: if auto_left && row_children.is_empty() {
+                            taffy::LengthPercentageAuto::AUTO
+                        } else {
+                            taffy::LengthPercentageAuto::length(0.0)
+                        },
+                        ..taffy::Rect::zero()
+                    },
+                    ..Default::default()
+                },
+                &r_items,
+            ) {
+                row_children.push(col);
+            }
+        }
+        if let Ok(row) = taffy.new_with_children(
+            taffy::Style {
+                display: taffy::Display::Flex,
+                flex_direction: taffy::FlexDirection::Row,
+                align_items: taffy::AlignItems::FLEX_START,
+                size: taffy::Size {
+                    width: taffy::Dimension::percent(1.0),
+                    height: taffy::Dimension::AUTO,
+                },
+                ..Default::default()
+            },
+            &row_children,
+        ) {
+            out.push(row);
+        }
+    };
+
+    for (nid, fl, clr) in blocks {
+        if clr != taffy::Clear::None {
+            flush_group(&mut left_floats, &mut right_floats, &mut flow_nodes, &mut out, taffy);
+        }
+        match fl {
+            taffy::Float::Left => {
+                if !flow_nodes.is_empty() {
+                    flush_group(&mut left_floats, &mut right_floats, &mut flow_nodes, &mut out, taffy);
+                }
+                left_floats.push(nid);
+            }
+            taffy::Float::Right => {
+                if !flow_nodes.is_empty() {
+                    flush_group(&mut left_floats, &mut right_floats, &mut flow_nodes, &mut out, taffy);
+                }
+                right_floats.push(nid);
+            }
+            taffy::Float::None => {
+                flow_nodes.push(nid);
+            }
+        }
+    }
+    flush_group(&mut left_floats, &mut right_floats, &mut flow_nodes, &mut out, taffy);
+    out
 }
 
 fn collect_effective_children(
@@ -711,7 +1150,11 @@ fn collect_inline_element_spans(
     let Some(style_ref) = styled.get(el_id) else {
         return;
     };
-    if style_ref.is_display_none() || style_ref.visibility_hidden() {
+    if style_ref.is_display_none()
+        || style_ref.visibility_hidden()
+        || style_ref.font_size_raw_px() <= 0.5
+        || style_ref.is_visually_clipped()
+    {
         return;
     }
     let href = resolve_element_href(doc, el_id, inherited_href);
@@ -798,9 +1241,29 @@ fn build_replaced_taffy_node(
             (LayoutBoxKind::Image { url: resolved, alt }, Some((iw, ih)), ar)
         }
         "svg" => {
-            let source = serialize_subtree_xml(doc, el_id);
-            let iw = parse_dim_attr("width").unwrap_or(48.0);
-            let ih = parse_dim_attr("height").unwrap_or(48.0);
+            let fg = style_ref.color();
+            let source = serialize_svg_with_color(doc, el_id, Some(fg));
+            let vb_dims = el
+                .get_attr("viewBox")
+                .or_else(|| el.get_attr("viewbox"))
+                .and_then(|vb| {
+                    let parts: Vec<f32> = vb
+                        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                        .filter(|s| !s.is_empty())
+                        .filter_map(|s| s.parse::<f32>().ok())
+                        .collect();
+                    (parts.len() == 4 && parts[2] > 0.0 && parts[3] > 0.0)
+                        .then_some((parts[2], parts[3]))
+                });
+            let (iw, ih) = match (parse_dim_attr("width"), parse_dim_attr("height"), vb_dims) {
+                (Some(w), Some(h), _) => (w, h),
+                (Some(w), None, Some((vw, vh))) => (w, (w * vh / vw).max(1.0)),
+                (None, Some(h), Some((vw, vh))) => ((h * vw / vh).max(1.0), h),
+                (None, None, Some((vw, vh))) => (vw, vh),
+                (Some(w), None, None) => (w, w),
+                (None, Some(h), None) => (h, h),
+                (None, None, None) => (24.0, 24.0),
+            };
             (LayoutBoxKind::Svg { source }, Some((iw, ih)), Some(iw / ih.max(1.0)))
         }
         "video" => {
@@ -908,17 +1371,31 @@ fn build_replaced_taffy_node(
     .expect("leaf creation succeeds")
 }
 
-fn serialize_subtree_xml(doc: &Document, node_id: NodeId) -> String {
+fn serialize_svg_with_color(doc: &Document, node_id: NodeId, inject_color: Option<RgbaColor>) -> String {
     let mut out = String::new();
     match &doc.node(node_id).kind {
         NodeKind::Element(el) => {
             out.push('<');
             out.push_str(&el.tag_name);
+            let mut has_xmlns = false;
+            let mut has_style = false;
             for a in &el.attrs {
+                if a.name == "xmlns" {
+                    has_xmlns = true;
+                }
+                if a.name == "style" {
+                    has_style = true;
+                }
                 out.push(' ');
                 out.push_str(&a.name);
                 out.push_str("=\"");
-                for ch in a.value.chars() {
+                let mut val_buf = a.value.clone();
+                if a.name == "style"
+                    && let Some(c) = inject_color
+                {
+                    val_buf = format!("color:rgb({},{},{});{}", c.r, c.g, c.b, val_buf);
+                }
+                for ch in val_buf.chars() {
                     match ch {
                         '"' => out.push_str("&quot;"),
                         '&' => out.push_str("&amp;"),
@@ -929,9 +1406,17 @@ fn serialize_subtree_xml(doc: &Document, node_id: NodeId) -> String {
                 }
                 out.push('"');
             }
+            if inject_color.is_some() && !has_xmlns && el.tag_name == "svg" {
+                out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+            }
+            if !has_style
+                && let Some(c) = inject_color
+            {
+                out.push_str(&format!(" style=\"color:rgb({},{},{})\"", c.r, c.g, c.b));
+            }
             out.push('>');
             for &cid in &doc.node(node_id).children {
-                out.push_str(&serialize_subtree_xml(doc, cid));
+                out.push_str(&serialize_svg_with_color(doc, cid, None));
             }
             out.push_str("</");
             out.push_str(&el.tag_name);
@@ -1225,11 +1710,13 @@ fn collect_layout_results(
     origin_y: f32,
     ancestor_fixed: bool,
     ancestor_hidden: bool,
+    parent_z: i32,
     clip_rect: Option<LayoutRect>,
     styled: &StyledDocument,
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
     font_map: &mut HashMap<(u64, u32), usize>,
+    next_order: &mut u32,
     out: &mut LayoutDocument,
 ) {
     let Ok(layout) = taffy.layout(taffy_id) else {
@@ -1240,6 +1727,7 @@ fn collect_layout_results(
     let mut is_fixed = ancestor_fixed;
     let mut is_hidden = ancestor_hidden;
     let mut self_overflow_hidden = false;
+    let mut effective_z = parent_z;
 
     if let Some(LayoutNodeContext::Element { dom_id, .. }) = taffy.get_node_context(taffy_id)
         && let Some(nstyle) = styled.get(*dom_id)
@@ -1247,6 +1735,10 @@ fn collect_layout_results(
         is_fixed |= nstyle.is_fixed();
         is_hidden |= nstyle.visibility_hidden();
         self_overflow_hidden = nstyle.overflow_hidden();
+        let own_z = nstyle.z_index();
+        if own_z != 0 {
+            effective_z = own_z;
+        }
         let (tx, ty) = nstyle.transform_translate(layout.size.width, layout.size.height);
         abs_x += tx;
         abs_y += ty;
@@ -1303,6 +1795,8 @@ fn collect_layout_results(
                     let bg_image_url = nstyle
                         .background_image_url()
                         .map(|raw| resolve_asset_url(doc, &raw));
+                    let box_order = *next_order;
+                    *next_order += 1;
                     out.boxes.push(LayoutBox {
                         node_id: *dom_id,
                         rect,
@@ -1316,8 +1810,10 @@ fn collect_layout_results(
                         box_shadows: nstyle.box_shadows(),
                         opacity: nstyle.opacity(),
                         overflow_hidden: nstyle.overflow_hidden(),
+                        clip_rect,
                         is_fixed,
-                        z_index: nstyle.z_index(),
+                        z_index: effective_z,
+                        paint_order: box_order,
                         link_href: link_href.clone(),
                         kind: kind.clone(),
                     });
@@ -1428,6 +1924,8 @@ fn collect_layout_results(
                                                 glyph_run.advance().max(1.0),
                                                 line_h,
                                             );
+                                            let text_order = *next_order;
+                                            *next_order += 1;
                                             out.text_runs.push(PositionedTextRun {
                                                 node_id: *dom_id,
                                                 text: slice.to_string(),
@@ -1439,6 +1937,12 @@ fn collect_layout_results(
                                                 underline: false,
                                                 strikethrough: false,
                                                 is_fixed,
+                                                z_index: effective_z,
+                                                paint_order: text_order,
+                                                clip_rect: Some(match next_clip {
+                                                    Some(c) => intersect_rect(c, rect),
+                                                    None => rect,
+                                                }),
                                                 glyphs,
                                                 link_href: link_href.clone(),
                                             });
@@ -1510,12 +2014,12 @@ fn collect_layout_results(
                                     line_h,
                                 );
 
-                                if let Some(clip) = next_clip {
-                                    let cx = run_rect.x + run_rect.width * 0.5;
-                                    let cy = run_rect.y + run_rect.height * 0.5;
-                                    if clip.width <= 1.5 || clip.height <= 1.5 || !clip.contains(cx, cy) {
-                                        continue;
-                                    }
+                                if let Some(clip) = next_clip
+                                    && (clip.width <= 1.5
+                                        || clip.height <= 1.5
+                                        || !run_rect.intersects(clip))
+                                {
+                                    continue;
                                 }
 
                                 if let Some(ref href) = link_href {
@@ -1527,6 +2031,8 @@ fn collect_layout_results(
                                     });
                                 }
 
+                                let text_order = *next_order;
+                                *next_order += 1;
                                 out.text_runs.push(PositionedTextRun {
                                     node_id,
                                     text: slice.to_string(),
@@ -1538,6 +2044,9 @@ fn collect_layout_results(
                                     underline: brush.underline,
                                     strikethrough: brush.strikethrough,
                                     is_fixed,
+                                    z_index: effective_z,
+                                    paint_order: text_order,
+                                    clip_rect: next_clip,
                                     glyphs,
                                     link_href,
                                 });
@@ -1559,11 +2068,13 @@ fn collect_layout_results(
                 abs_y,
                 is_fixed,
                 is_hidden,
+                effective_z,
                 next_clip,
                 styled,
                 font_cx,
                 layout_cx,
                 font_map,
+                next_order,
                 out,
             );
         }

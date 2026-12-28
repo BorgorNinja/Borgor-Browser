@@ -3,6 +3,9 @@
     g.window = g;
     g.self = g;
     g.globalThis = g;
+    g.top = g;
+    g.parent = g;
+    g.frames = g;
     g.innerWidth = __borgor_viewport_w();
     g.innerHeight = __borgor_viewport_h();
     g.devicePixelRatio = 1;
@@ -20,10 +23,82 @@
     };
 
     const _t0 = Date.now();
+    const _perfEntries = [];
     g.performance = {
         now: function() { return Date.now() - _t0; },
         timeOrigin: _t0,
+        timing: {
+            navigationStart: _t0,
+            unloadEventStart: _t0,
+            unloadEventEnd: _t0,
+            redirectStart: 0,
+            redirectEnd: 0,
+            fetchStart: _t0,
+            domainLookupStart: _t0,
+            domainLookupEnd: _t0,
+            connectStart: _t0,
+            connectEnd: _t0,
+            secureConnectionStart: _t0,
+            requestStart: _t0,
+            responseStart: _t0 + 1,
+            responseEnd: _t0 + 2,
+            domLoading: _t0 + 2,
+            domInteractive: _t0 + 5,
+            domContentLoadedEventStart: _t0 + 6,
+            domContentLoadedEventEnd: _t0 + 6,
+            domComplete: _t0 + 8,
+            loadEventStart: _t0 + 8,
+            loadEventEnd: _t0 + 8,
+        },
+        navigation: { type: 0, redirectCount: 0 },
+        mark: function(name, opts) {
+            var t = (opts && typeof opts.startTime === "number") ? opts.startTime : g.performance.now();
+            var entry = { name: String(name), entryType: "mark", startTime: t, duration: 0, detail: opts ? opts.detail : null };
+            _perfEntries.push(entry);
+            return entry;
+        },
+        measure: function(name, startMark, endMark) {
+            var s = 0, e = g.performance.now();
+            if (typeof startMark === "string") {
+                for (var i = _perfEntries.length - 1; i >= 0; i--) {
+                    if (_perfEntries[i].name === startMark) { s = _perfEntries[i].startTime; break; }
+                }
+            }
+            if (typeof endMark === "string") {
+                for (var j = _perfEntries.length - 1; j >= 0; j--) {
+                    if (_perfEntries[j].name === endMark) { e = _perfEntries[j].startTime; break; }
+                }
+            }
+            var entry = { name: String(name), entryType: "measure", startTime: s, duration: Math.max(0, e - s) };
+            _perfEntries.push(entry);
+            return entry;
+        },
+        clearMarks: function(name) {
+            for (var i = _perfEntries.length - 1; i >= 0; i--) {
+                if (_perfEntries[i].entryType === "mark" && (!name || _perfEntries[i].name === name)) _perfEntries.splice(i, 1);
+            }
+        },
+        clearMeasures: function(name) {
+            for (var i = _perfEntries.length - 1; i >= 0; i--) {
+                if (_perfEntries[i].entryType === "measure" && (!name || _perfEntries[i].name === name)) _perfEntries.splice(i, 1);
+            }
+        },
+        getEntries: function() { return _perfEntries.slice(); },
+        getEntriesByType: function(t) { return _perfEntries.filter(function(e) { return e.entryType === t; }); },
+        getEntriesByName: function(n, t) { return _perfEntries.filter(function(e) { return e.name === n && (!t || e.entryType === t); }); },
+        toJSON: function() { return { timing: g.performance.timing, navigation: g.performance.navigation }; },
     };
+    g.PerformanceObserver = g.PerformanceObserver || function(cb) {
+        this._cb = cb;
+        this.observe = function() {};
+        this.disconnect = function() {};
+        this.takeRecords = function() { return []; };
+    };
+    g.PerformanceObserver.supportedEntryTypes = ["mark", "measure", "navigation", "resource"];
+    g.requestIdleCallback = g.requestIdleCallback || function(cb) {
+        return g.setTimeout(function() { cb({ didTimeout: false, timeRemaining: function() { return 16; } }); }, 0);
+    };
+    g.cancelIdleCallback = g.cancelIdleCallback || function(id) { g.clearTimeout(id); };
 
     g.crypto = g.crypto || {
         getRandomValues: function(arr) {
@@ -64,130 +139,16 @@
         return output;
     };
 
-    g.__borgor_microtasks = [];
     g.queueMicrotask = function(cb) {
-        if (typeof cb === "function") g.__borgor_microtasks.push(cb);
-    };
-    g.__borgor_drain_microtasks = function() {
-        var guard = 0;
-        while (g.__borgor_microtasks.length > 0 && guard < 1024) {
-            guard++;
-            var batch = g.__borgor_microtasks.splice(0, g.__borgor_microtasks.length);
-            for (var i = 0; i < batch.length; i++) {
-                try { batch[i](); } catch (e) { if (g.console) g.console.error("Microtask error:", e); }
-            }
-        }
-    };
-
-    function BorgorPromise(executor) {
-        var self = this;
-        self._state = 0; // 0 = pending, 1 = fulfilled, 2 = rejected
-        self._value = undefined;
-        self._handlers = [];
-        function schedule(fn) {
-            g.queueMicrotask(fn);
-        }
-        function handle(handler) {
-            if (self._state === 0) {
-                self._handlers.push(handler);
-                return;
-            }
-            schedule(function() {
-                var cb = self._state === 1 ? handler.onFulfilled : handler.onRejected;
-                if (typeof cb !== "function") {
-                    if (self._state === 1) handler.resolve(self._value);
-                    else handler.reject(self._value);
-                    return;
-                }
-                try {
-                    handler.resolve(cb(self._value));
-                } catch (err) {
-                    handler.reject(err);
-                }
+        if (typeof cb === "function") {
+            Promise.resolve().then(function() {
+                cb();
+            }).catch(function(e) {
+                if (g.console) g.console.error("Microtask error:", e && (e.stack || e));
             });
         }
-        function resolve(val) {
-            if (self._state !== 0) return;
-            if (val && (typeof val === "object" || typeof val === "function") && typeof val.then === "function") {
-                try {
-                    val.then(resolve, reject);
-                } catch (err) {
-                    reject(err);
-                }
-                return;
-            }
-            self._state = 1;
-            self._value = val;
-            var list = self._handlers.splice(0);
-            for (var i = 0; i < list.length; i++) handle(list[i]);
-        }
-        function reject(err) {
-            if (self._state !== 0) return;
-            self._state = 2;
-            self._value = err;
-            var list = self._handlers.splice(0);
-            for (var i = 0; i < list.length; i++) handle(list[i]);
-        }
-        self._handle = handle;
-        try {
-            executor(resolve, reject);
-        } catch (err) {
-            reject(err);
-        }
-    }
-    BorgorPromise.prototype.then = function(onFulfilled, onRejected) {
-        var self = this;
-        return new BorgorPromise(function(resolve, reject) {
-            self._handle({ onFulfilled: onFulfilled, onRejected: onRejected, resolve: resolve, reject: reject });
-        });
     };
-    BorgorPromise.prototype.catch = function(onRejected) {
-        return this.then(undefined, onRejected);
-    };
-    BorgorPromise.prototype.finally = function(onFinally) {
-        return this.then(
-            function(v) { return BorgorPromise.resolve(onFinally()).then(function() { return v; }); },
-            function(r) { return BorgorPromise.resolve(onFinally()).then(function() { throw r; }); }
-        );
-    };
-    BorgorPromise.resolve = function(v) {
-        if (v instanceof BorgorPromise) return v;
-        return new BorgorPromise(function(resolve) { resolve(v); });
-    };
-    BorgorPromise.reject = function(r) {
-        return new BorgorPromise(function(_resolve, reject) { reject(r); });
-    };
-    BorgorPromise.all = function(iter) {
-        var arr = Array.from(iter || []);
-        return new BorgorPromise(function(resolve, reject) {
-            if (arr.length === 0) { resolve([]); return; }
-            var out = new Array(arr.length);
-            var rem = arr.length;
-            arr.forEach(function(item, idx) {
-                BorgorPromise.resolve(item).then(function(v) {
-                    out[idx] = v;
-                    rem--;
-                    if (rem === 0) resolve(out);
-                }, reject);
-            });
-        });
-    };
-    BorgorPromise.race = function(iter) {
-        var arr = Array.from(iter || []);
-        return new BorgorPromise(function(resolve, reject) {
-            arr.forEach(function(item) { BorgorPromise.resolve(item).then(resolve, reject); });
-        });
-    };
-    BorgorPromise.allSettled = function(iter) {
-        var arr = Array.from(iter || []);
-        return BorgorPromise.all(arr.map(function(p) {
-            return BorgorPromise.resolve(p).then(
-                function(value) { return { status: "fulfilled", value: value }; },
-                function(reason) { return { status: "rejected", reason: reason }; }
-            );
-        }));
-    };
-    g.Promise = BorgorPromise;
+    g.__borgor_drain_microtasks = function() {};
 
     g.navigator = {
         userAgent: cfg.ua || "BorgorBrowser",
@@ -421,7 +382,7 @@
 
     // Events with capture/bubble support
     g.Event = function(type, opts) {
-        this.type = String(type);
+        this.type = type !== undefined ? String(type) : "";
         this.bubbles = !!(opts && opts.bubbles);
         this.cancelable = !!(opts && opts.cancelable);
         this.defaultPrevented = false;
@@ -430,6 +391,7 @@
         this.target = null;
         this.currentTarget = null;
         this.eventPhase = 0;
+        this.timeStamp = g.performance ? g.performance.now() : 0;
     };
     g.Event.CAPTURING_PHASE = 1;
     g.Event.AT_TARGET = 2;
@@ -437,24 +399,57 @@
     g.Event.prototype.preventDefault = function() { if (this.cancelable) this.defaultPrevented = true; };
     g.Event.prototype.stopPropagation = function() { this.cancelBubble = true; };
     g.Event.prototype.stopImmediatePropagation = function() { this.cancelBubble = true; this._stopImmediate = true; };
+    g.Event.prototype.initEvent = function(type, bubbles, cancelable) {
+        this.type = String(type);
+        this.bubbles = !!bubbles;
+        this.cancelable = !!cancelable;
+    };
     g.CustomEvent = function(type, opts) {
         g.Event.call(this, type, opts);
         this.detail = opts ? opts.detail : null;
     };
     g.CustomEvent.prototype = Object.create(g.Event.prototype);
-    g.MouseEvent = function(type, opts) {
+    g.CustomEvent.prototype.constructor = g.CustomEvent;
+    g.CustomEvent.prototype.initCustomEvent = function(type, bubbles, cancelable, detail) {
+        this.initEvent(type, bubbles, cancelable);
+        this.detail = detail === undefined ? null : detail;
+    };
+    g.UIEvent = function(type, opts) {
         g.Event.call(this, type, opts);
+        this.detail = (opts && opts.detail) || 0;
+        this.view = (opts && opts.view) || g;
+    };
+    g.UIEvent.prototype = Object.create(g.Event.prototype);
+    g.UIEvent.prototype.constructor = g.UIEvent;
+    g.MouseEvent = function(type, opts) {
+        g.UIEvent.call(this, type, opts);
         this.clientX = (opts && opts.clientX) || 0;
         this.clientY = (opts && opts.clientY) || 0;
         this.button = (opts && opts.button) || 0;
     };
-    g.MouseEvent.prototype = Object.create(g.Event.prototype);
+    g.MouseEvent.prototype = Object.create(g.UIEvent.prototype);
+    g.MouseEvent.prototype.constructor = g.MouseEvent;
     g.KeyboardEvent = function(type, opts) {
-        g.Event.call(this, type, opts);
+        g.UIEvent.call(this, type, opts);
         this.key = (opts && opts.key) || "";
         this.code = (opts && opts.code) || "";
     };
-    g.KeyboardEvent.prototype = Object.create(g.Event.prototype);
+    g.KeyboardEvent.prototype = Object.create(g.UIEvent.prototype);
+    g.KeyboardEvent.prototype.constructor = g.KeyboardEvent;
+    ["FocusEvent", "InputEvent", "MessageEvent", "ErrorEvent", "PromiseRejectionEvent", "HashChangeEvent", "PopStateEvent", "PageTransitionEvent"].forEach(function(name) {
+        g[name] = function(type, opts) {
+            g.Event.call(this, type, opts);
+            if (opts && typeof opts === "object") Object.assign(this, opts);
+        };
+        g[name].prototype = Object.create(g.Event.prototype);
+        g[name].prototype.constructor = g[name];
+    });
+    g.DOMException = g.DOMException || function(message, name) {
+        this.message = message ? String(message) : "";
+        this.name = name ? String(name) : "Error";
+    };
+    g.DOMException.prototype = Object.create(Error.prototype);
+    g.DOMException.prototype.constructor = g.DOMException;
 
     g.__borgor_listeners = Object.create(null);
     function normalizeCapture(opts) {
@@ -956,7 +951,84 @@
         this.close = function() { this.connectionState = "closed"; };
     };
 
-    // Full DOM Element implementation
+    // Distinct DOM prototype hierarchy (EventTarget -> Node -> Element -> HTMLElement / SVGElement / ShadowRoot / Document)
+    function EventTarget() {}
+    function Node() {}
+    Node.prototype = Object.create(EventTarget.prototype);
+    Node.prototype.constructor = Node;
+    Node.ELEMENT_NODE = 1;
+    Node.TEXT_NODE = 3;
+    Node.COMMENT_NODE = 8;
+    Node.DOCUMENT_NODE = 9;
+    Node.DOCUMENT_FRAGMENT_NODE = 11;
+
+    function CharacterData() {}
+    CharacterData.prototype = Object.create(Node.prototype);
+    CharacterData.prototype.constructor = CharacterData;
+    function Text() {}
+    Text.prototype = Object.create(CharacterData.prototype);
+    Text.prototype.constructor = Text;
+    function Comment() {}
+    Comment.prototype = Object.create(CharacterData.prototype);
+    Comment.prototype.constructor = Comment;
+
+    function DocumentFragment() {}
+    DocumentFragment.prototype = Object.create(Node.prototype);
+    DocumentFragment.prototype.constructor = DocumentFragment;
+
+    function ShadowRoot() {}
+    ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
+    ShadowRoot.prototype.constructor = ShadowRoot;
+
+    function Element() {}
+    Element.prototype = Object.create(Node.prototype);
+    Element.prototype.constructor = Element;
+
+    function HTMLElement() {}
+    HTMLElement.prototype = Object.create(Element.prototype);
+    HTMLElement.prototype.constructor = HTMLElement;
+
+    function SVGElement() {}
+    SVGElement.prototype = Object.create(Element.prototype);
+    SVGElement.prototype.constructor = SVGElement;
+
+    function Document() {}
+    Document.prototype = Object.create(Node.prototype);
+    Document.prototype.constructor = Document;
+    function HTMLDocument() {}
+    HTMLDocument.prototype = Object.create(Document.prototype);
+    HTMLDocument.prototype.constructor = HTMLDocument;
+
+    function parseStyleString(raw) {
+        var pairs = [];
+        var parts = String(raw || "").split(";");
+        for (var i = 0; i < parts.length; i++) {
+            var part = parts[i].trim();
+            if (!part) continue;
+            var idx = part.indexOf(":");
+            if (idx <= 0) continue;
+            var k = part.slice(0, idx).trim().toLowerCase();
+            var v = part.slice(idx + 1).trim();
+            var found = false;
+            for (var j = 0; j < pairs.length; j++) {
+                if (pairs[j][0] === k) {
+                    pairs[j][1] = v;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) pairs.push([k, v]);
+        }
+        return pairs;
+    }
+
+    function camelToKebab(prop) {
+        var s = String(prop);
+        if (s === "cssFloat") return "float";
+        if (s.indexOf("--") === 0) return s;
+        return s.replace(/[A-Z]/g, function(m) { return "-" + m.toLowerCase(); }).toLowerCase();
+    }
+
     function BorgorElement(nodeId) {
         this.__nodeId = nodeId;
         this.__listeners = Object.create(null);
@@ -981,280 +1053,152 @@
                 var cur = (__borgor_get_attr(self.__nodeId, "class") || "").split(/\s+/).filter(Boolean);
                 return cur.indexOf(cls) !== -1;
             },
-            toggle: function(cls) {
+            toggle: function(cls, force) {
+                if (force === true) { this.add(cls); return true; }
+                if (force === false) { this.remove(cls); return false; }
                 if (this.contains(cls)) { this.remove(cls); return false; }
                 this.add(cls); return true;
+            },
+            replace: function(oldCls, newCls) {
+                if (!this.contains(oldCls)) return false;
+                this.remove(oldCls);
+                this.add(newCls);
+                return true;
             }
         };
         this.dataset = new Proxy({}, {
             get: function(_t, prop) {
-                const attr = "data-" + String(prop).replace(/[A-Z]/g, m => "-" + m.toLowerCase());
-                return __borgor_get_attr(self.__nodeId, attr) || undefined;
+                if (typeof prop === "symbol") return undefined;
+                const attr = "data-" + String(prop).replace(/[A-Z]/g, function(m) { return "-" + m.toLowerCase(); });
+                const v = __borgor_get_attr(self.__nodeId, attr);
+                return v === null ? undefined : v;
             },
             set: function(_t, prop, val) {
-                const attr = "data-" + String(prop).replace(/[A-Z]/g, m => "-" + m.toLowerCase());
+                const attr = "data-" + String(prop).replace(/[A-Z]/g, function(m) { return "-" + m.toLowerCase(); });
                 __borgor_set_attr(self.__nodeId, attr, String(val));
+                return true;
+            },
+            deleteProperty: function(_t, prop) {
+                const attr = "data-" + String(prop).replace(/[A-Z]/g, function(m) { return "-" + m.toLowerCase(); });
+                __borgor_remove_attr(self.__nodeId, attr);
                 return true;
             }
         });
+        function getStyleProp(cssName) {
+            var pairs = parseStyleString(__borgor_get_attr(self.__nodeId, "style"));
+            var k = String(cssName).toLowerCase();
+            for (var i = 0; i < pairs.length; i++) {
+                if (pairs[i][0] === k) return pairs[i][1];
+            }
+            return "";
+        }
+        function setStyleProp(cssName, val) {
+            var pairs = parseStyleString(__borgor_get_attr(self.__nodeId, "style"));
+            var k = String(cssName).toLowerCase();
+            var vs = val == null ? "" : String(val).trim();
+            var out = [];
+            var replaced = false;
+            for (var i = 0; i < pairs.length; i++) {
+                if (pairs[i][0] === k) {
+                    if (vs !== "") { out.push([k, vs]); replaced = true; }
+                } else {
+                    out.push(pairs[i]);
+                }
+            }
+            if (!replaced && vs !== "") out.push([k, vs]);
+            var serialized = out.map(function(p) { return p[0] + ": " + p[1]; }).join("; ");
+            if (serialized) __borgor_set_attr(self.__nodeId, "style", serialized);
+            else __borgor_remove_attr(self.__nodeId, "style");
+        }
         this.style = new Proxy({}, {
             get: function(_t, prop) {
+                if (typeof prop === "symbol") return undefined;
                 if (prop === "setProperty") {
-                    return function(p, v) {
-                        var existing = __borgor_get_attr(self.__nodeId, "style") || "";
-                        var next = existing ? existing + "; " + p + ": " + v : p + ": " + v;
-                        __borgor_set_attr(self.__nodeId, "style", next);
-                    };
+                    return function(p, v) { setStyleProp(p, v); };
                 }
                 if (prop === "getPropertyValue") {
-                    return function(p) {
-                        var s = __borgor_get_attr(self.__nodeId, "style") || "";
-                        var re = new RegExp("(?:^|;)\\s*" + String(p) + "\\s*:\\s*([^;]+)", "i");
-                        var m = s.match(re);
-                        return m ? m[1].trim() : "";
-                    };
+                    return function(p) { return getStyleProp(p); };
                 }
                 if (prop === "removeProperty") {
-                    return function() {};
+                    return function(p) { var old = getStyleProp(p); setStyleProp(p, ""); return old; };
                 }
                 if (prop === "cssText") {
                     return __borgor_get_attr(self.__nodeId, "style") || "";
                 }
-                return "";
+                if (prop === "length") {
+                    return parseStyleString(__borgor_get_attr(self.__nodeId, "style")).length;
+                }
+                if (prop === "item") {
+                    return function(i) {
+                        var pairs = parseStyleString(__borgor_get_attr(self.__nodeId, "style"));
+                        return pairs[i] ? pairs[i][0] : "";
+                    };
+                }
+                return getStyleProp(camelToKebab(prop));
             },
             set: function(_t, prop, val) {
                 if (prop === "cssText") {
-                    __borgor_set_attr(self.__nodeId, "style", String(val));
+                    var s = val == null ? "" : String(val);
+                    if (s) __borgor_set_attr(self.__nodeId, "style", s);
+                    else __borgor_remove_attr(self.__nodeId, "style");
                     return true;
                 }
-                var cssProp = String(prop).replace(/[A-Z]/g, function(m) { return "-" + m.toLowerCase(); });
-                var existing = __borgor_get_attr(self.__nodeId, "style") || "";
-                var next = existing ? existing + "; " + cssProp + ": " + val : cssProp + ": " + val;
-                __borgor_set_attr(self.__nodeId, "style", next);
+                setStyleProp(camelToKebab(prop), val);
                 return true;
             }
         });
     }
+    BorgorElement.prototype = HTMLElement.prototype;
 
     function nodeInfo(id) {
         try { return JSON.parse(__borgor_node_info(id)); } catch (_e) { return { nodeType: 1, nodeName: "", tagName: "" }; }
     }
 
-    Object.defineProperty(BorgorElement.prototype, "nodeType", { get: function() { return nodeInfo(this.__nodeId).nodeType; } });
-    Object.defineProperty(BorgorElement.prototype, "nodeName", { get: function() { return nodeInfo(this.__nodeId).nodeName; } });
-    Object.defineProperty(BorgorElement.prototype, "tagName", { get: function() { return nodeInfo(this.__nodeId).tagName; } });
-    Object.defineProperty(BorgorElement.prototype, "parentNode", { get: function() { return wrapNode(__borgor_parent_node(this.__nodeId)); } });
-    Object.defineProperty(BorgorElement.prototype, "parentElement", {
-        get: function() {
-            const p = wrapNode(__borgor_parent_node(this.__nodeId));
-            return p && p.nodeType === 1 ? p : null;
-        }
-    });
-    Object.defineProperty(BorgorElement.prototype, "childNodes", {
-        get: function() {
-            const raw = __borgor_children(this.__nodeId);
-            return raw ? raw.split(",").filter(Boolean).map(n => wrapNode(Number(n))) : [];
-        }
-    });
-    Object.defineProperty(BorgorElement.prototype, "children", {
-        get: function() { return this.childNodes.filter(n => n && n.nodeType === 1); }
-    });
-    Object.defineProperty(BorgorElement.prototype, "firstChild", { get: function() { const c = this.childNodes; return c.length ? c[0] : null; } });
-    Object.defineProperty(BorgorElement.prototype, "lastChild", { get: function() { const c = this.childNodes; return c.length ? c[c.length - 1] : null; } });
-    Object.defineProperty(BorgorElement.prototype, "firstElementChild", { get: function() { const c = this.children; return c.length ? c[0] : null; } });
-    Object.defineProperty(BorgorElement.prototype, "lastElementChild", { get: function() { const c = this.children; return c.length ? c[c.length - 1] : null; } });
-    Object.defineProperty(BorgorElement.prototype, "previousSibling", { get: function() { return wrapNode(__borgor_sibling(this.__nodeId, -1)); } });
-    Object.defineProperty(BorgorElement.prototype, "nextSibling", { get: function() { return wrapNode(__borgor_sibling(this.__nodeId, 1)); } });
-
-    Object.defineProperty(BorgorElement.prototype, "textContent", {
-        get: function() { return __borgor_get_text(this.__nodeId); },
-        set: function(v) { __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
-    });
-    Object.defineProperty(BorgorElement.prototype, "data", {
-        get: function() { return __borgor_get_text(this.__nodeId); },
-        set: function(v) { __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
-    });
-    Object.defineProperty(BorgorElement.prototype, "nodeValue", {
-        get: function() { return this.nodeType === 3 ? __borgor_get_text(this.__nodeId) : null; },
-        set: function(v) { if (this.nodeType === 3) __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
-    });
-    Object.defineProperty(BorgorElement.prototype, "innerText", {
-        get: function() { return __borgor_get_text(this.__nodeId); },
-        set: function(v) { __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
-    });
-    Object.defineProperty(BorgorElement.prototype, "innerHTML", {
-        get: function() { return __borgor_get_inner_html(this.__nodeId); },
-        set: function(v) { __borgor_set_html(this.__nodeId, v == null ? "" : String(v)); }
-    });
-    Object.defineProperty(BorgorElement.prototype, "outerHTML", {
-        get: function() { return __borgor_get_outer_html(this.__nodeId); }
-    });
-    Object.defineProperty(BorgorElement.prototype, "id", {
-        get: function() { return __borgor_get_attr(this.__nodeId, "id") || ""; },
-        set: function(v) { __borgor_set_attr(this.__nodeId, "id", String(v)); }
-    });
-    Object.defineProperty(BorgorElement.prototype, "className", {
-        get: function() { return __borgor_get_attr(this.__nodeId, "class") || ""; },
-        set: function(v) { __borgor_set_attr(this.__nodeId, "class", String(v)); }
-    });
-    Object.defineProperty(BorgorElement.prototype, "value", {
-        get: function() { return __borgor_get_form_value(this.__nodeId); },
-        set: function(v) { __borgor_set_form_value(this.__nodeId, String(v)); }
-    });
-    Object.defineProperty(BorgorElement.prototype, "width", {
-        get: function() { const v = __borgor_get_attr(this.__nodeId, "width"); return v ? Number(v) : 300; },
-        set: function(v) { __borgor_set_attr(this.__nodeId, "width", String(v)); }
-    });
-    Object.defineProperty(BorgorElement.prototype, "height", {
-        get: function() { const v = __borgor_get_attr(this.__nodeId, "height"); return v ? Number(v) : 150; },
-        set: function(v) { __borgor_set_attr(this.__nodeId, "height", String(v)); }
-    });
-    BorgorElement.prototype.getAttribute = function(k) { return __borgor_get_attr(this.__nodeId, String(k)); };
-    BorgorElement.prototype.setAttribute = function(k, v) { __borgor_set_attr(this.__nodeId, String(k), String(v)); };
-    BorgorElement.prototype.removeAttribute = function(k) { __borgor_remove_attr(this.__nodeId, String(k)); };
-    BorgorElement.prototype.hasAttribute = function(k) { return __borgor_get_attr(this.__nodeId, String(k)) !== null; };
-    BorgorElement.prototype.appendChild = function(child) {
-        if (child && typeof child.__nodeId === "number") {
-            if (child.__isFragment) {
-                for (const c of child.childNodes) __borgor_append_child(this.__nodeId, c.__nodeId);
-            } else {
-                __borgor_append_child(this.__nodeId, child.__nodeId);
-            }
-        }
-        return child;
-    };
-    BorgorElement.prototype.insertBefore = function(newNode, refNode) {
-        if (newNode && typeof newNode.__nodeId === "number") {
-            const refId = refNode && typeof refNode.__nodeId === "number" ? refNode.__nodeId : -1;
-            if (newNode.__isFragment) {
-                for (const c of newNode.childNodes) __borgor_insert_before(this.__nodeId, c.__nodeId, refId);
-            } else {
-                __borgor_insert_before(this.__nodeId, newNode.__nodeId, refId);
-            }
-        }
-        return newNode;
-    };
-    BorgorElement.prototype.replaceChild = function(newNode, oldNode) {
-        this.insertBefore(newNode, oldNode);
-        this.removeChild(oldNode);
-        return oldNode;
-    };
-    BorgorElement.prototype.cloneNode = function(deep) {
-        return wrapNode(__borgor_clone_node(this.__nodeId, !!deep));
-    };
-    BorgorElement.prototype.removeChild = function(child) {
-        if (child && typeof child.__nodeId === "number") __borgor_remove_child(this.__nodeId, child.__nodeId);
-        return child;
-    };
-    BorgorElement.prototype.remove = function() { __borgor_remove_self(this.__nodeId); };
-    BorgorElement.prototype.focus = function() {};
-    BorgorElement.prototype.blur = function() {};
-    BorgorElement.prototype.contains = function(other) {
-        if (!other || typeof other.__nodeId !== "number") return false;
-        const chain = (__borgor_ancestor_chain(other.__nodeId) || "").split(",").filter(Boolean).map(Number);
-        return chain.indexOf(this.__nodeId) !== -1;
-    };
-    BorgorElement.prototype.matches = function(sel) {
-        const s = String(sel).trim();
-        if (s.startsWith("#")) return this.id === s.slice(1);
-        if (s.startsWith(".")) return this.classList.contains(s.slice(1));
-        return this.tagName.toLowerCase() === s.toLowerCase();
-    };
-    BorgorElement.prototype.closest = function(sel) {
-        let cur = this;
-        while (cur && cur.nodeType === 1) {
-            if (cur.matches(sel)) return cur;
-            cur = cur.parentElement;
-        }
-        return null;
-    };
-    BorgorElement.prototype.querySelector = function(sel) {
-        const matches = this.querySelectorAll(sel);
-        return matches.length ? matches[0] : null;
-    };
-    BorgorElement.prototype.querySelectorAll = function(sel) {
-        return __borgor_query_all(String(sel)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); }).filter(el => this === wrapNode(0) || this.contains(el));
-    };
-    BorgorElement.prototype.getBoundingClientRect = function() {
-        try { return JSON.parse(__borgor_layout_rect(this.__nodeId)); }
-        catch (_e) { return { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-    };
-    Object.defineProperty(BorgorElement.prototype, "offsetWidth", { get: function() { return Math.round(this.getBoundingClientRect().width); } });
-    Object.defineProperty(BorgorElement.prototype, "offsetHeight", { get: function() { return Math.round(this.getBoundingClientRect().height); } });
-    Object.defineProperty(BorgorElement.prototype, "offsetLeft", { get: function() { return Math.round(this.getBoundingClientRect().x); } });
-    Object.defineProperty(BorgorElement.prototype, "offsetTop", { get: function() { return Math.round(this.getBoundingClientRect().y); } });
-    Object.defineProperty(BorgorElement.prototype, "clientWidth", { get: function() { return Math.round(this.getBoundingClientRect().width); } });
-    Object.defineProperty(BorgorElement.prototype, "clientHeight", { get: function() { return Math.round(this.getBoundingClientRect().height); } });
-    BorgorElement.prototype.scrollIntoView = function() {
-        const r = this.getBoundingClientRect();
-        __borgor_scroll_to(0, Math.max(0, r.top));
-    };
-    BorgorElement.prototype.getContext = function(kind) {
-        if (String(kind).toLowerCase() === "2d") {
-            const w = this.width || 300;
-            const h = this.height || 150;
-            __borgor_canvas_op(this.__nodeId, '{"op":"init"}', w, h);
-            return makeCanvas2D(this.__nodeId);
-        }
-        return null;
-    };
-    BorgorElement.prototype.play = function() { __borgor_media_cmd(this.__nodeId, "play"); return Promise.resolve(); };
-    BorgorElement.prototype.pause = function() { __borgor_media_cmd(this.__nodeId, "pause"); };
-    BorgorElement.prototype.requestFullscreen = function() { __borgor_media_cmd(this.__nodeId, "fullscreen"); return Promise.resolve(); };
-    BorgorElement.prototype.submit = function() { __borgor_submit_form(this.__nodeId); };
-    BorgorElement.prototype.attachShadow = function(_opts) {
-        if (!this.shadowRoot) {
-            const root = g.document.createElement("shadow-root");
-            this.shadowRoot = root;
-            __borgor_append_child(this.__nodeId, root.__nodeId);
-        }
-        return this.shadowRoot;
-    };
-    BorgorElement.prototype.addEventListener = function(type, fn, opts) {
+    // EventTarget methods
+    EventTarget.prototype.addEventListener = function(type, fn, opts) {
         if (typeof fn !== "function") return;
+        if (!this.__listeners) this.__listeners = Object.create(null);
         if (!this.__listeners[type]) this.__listeners[type] = [];
         this.__listeners[type].push({ fn: fn, capture: normalizeCapture(opts) });
     };
-    BorgorElement.prototype.removeEventListener = function(type, fn, opts) {
-        var list = this.__listeners[type];
+    EventTarget.prototype.removeEventListener = function(type, fn, opts) {
+        var list = this.__listeners && this.__listeners[type];
         if (!list) return;
         var cap = normalizeCapture(opts);
         this.__listeners[type] = list.filter(function(x) { return !(x.fn === fn && x.capture === cap); });
     };
-    BorgorElement.prototype.dispatchEvent = function(ev) {
+    EventTarget.prototype.dispatchEvent = function(ev) {
+        if (typeof this.__nodeId !== "number") return true;
         ev.target = this;
         const chainIds = (__borgor_ancestor_chain(this.__nodeId) || "").split(",").filter(Boolean).map(Number);
         const path = chainIds.map(wrapNode).filter(Boolean);
         if (!path.length) path.push(this);
 
-        // 1. Capture phase (root -> parent of target)
         ev.eventPhase = 1;
         for (let i = 0; i < path.length - 1 && !ev.cancelBubble; i++) {
             const el = path[i];
             ev.currentTarget = el;
-            for (const entry of (el.__listeners[ev.type] || []).slice()) {
+            for (const entry of ((el.__listeners && el.__listeners[ev.type]) || []).slice()) {
                 if (entry.capture) {
                     entry.fn.call(el, ev);
                     if (ev._stopImmediate) break;
                 }
             }
         }
-        // 2. Target phase
         if (!ev.cancelBubble) {
             ev.eventPhase = 2;
             ev.currentTarget = this;
-            for (const entry of (this.__listeners[ev.type] || []).slice()) {
+            for (const entry of ((this.__listeners && this.__listeners[ev.type]) || []).slice()) {
                 entry.fn.call(this, ev);
                 if (ev._stopImmediate) break;
             }
         }
-        // 3. Bubble phase (parent -> root -> document -> window)
         if (ev.bubbles && !ev.cancelBubble) {
             ev.eventPhase = 3;
             for (let i = path.length - 2; i >= 0 && !ev.cancelBubble; i--) {
                 const el = path[i];
                 ev.currentTarget = el;
-                for (const entry of (el.__listeners[ev.type] || []).slice()) {
+                for (const entry of ((el.__listeners && el.__listeners[ev.type]) || []).slice()) {
                     if (!entry.capture) {
                         entry.fn.call(el, ev);
                         if (ev._stopImmediate) break;
@@ -1265,20 +1209,455 @@
         }
         return !ev.defaultPrevented;
     };
-    BorgorElement.prototype.click = function() {
-        this.dispatchEvent(new g.MouseEvent("click", { bubbles: true, cancelable: true }));
+
+    // Node properties & methods
+    Object.defineProperty(Node.prototype, "ownerDocument", { get: function() { return g.document; } });
+    Object.defineProperty(Node.prototype, "nodeType", {
+        get: function() {
+            if (this.__isComment) return 8;
+            if (this.__isFragment) return 11;
+            return typeof this.__nodeId === "number" ? nodeInfo(this.__nodeId).nodeType : 9;
+        }
+    });
+    Object.defineProperty(Node.prototype, "nodeName", {
+        get: function() {
+            if (this.__isComment) return "#comment";
+            if (this.__isFragment) return "#document-fragment";
+            return typeof this.__nodeId === "number" ? nodeInfo(this.__nodeId).nodeName : "#document";
+        }
+    });
+    Object.defineProperty(Node.prototype, "parentNode", { get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_parent_node(this.__nodeId)) : null; } });
+    Object.defineProperty(Node.prototype, "parentElement", {
+        get: function() {
+            const p = this.parentNode;
+            return p && p.nodeType === 1 ? p : null;
+        }
+    });
+    Object.defineProperty(Node.prototype, "isConnected", {
+        get: function() {
+            if (typeof this.__nodeId !== "number") return this === g.document;
+            const chain = (__borgor_ancestor_chain(this.__nodeId) || "").split(",").filter(Boolean).map(Number);
+            return chain.length > 0 && chain[0] === 0;
+        }
+    });
+    Object.defineProperty(Node.prototype, "childNodes", {
+        get: function() {
+            if (typeof this.__nodeId !== "number") return [];
+            const raw = __borgor_children(this.__nodeId);
+            return raw ? raw.split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); }) : [];
+        }
+    });
+    Object.defineProperty(Node.prototype, "firstChild", { get: function() { const c = this.childNodes; return c.length ? c[0] : null; } });
+    Object.defineProperty(Node.prototype, "lastChild", { get: function() { const c = this.childNodes; return c.length ? c[c.length - 1] : null; } });
+    Object.defineProperty(Node.prototype, "previousSibling", { get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_sibling(this.__nodeId, -1)) : null; } });
+    Object.defineProperty(Node.prototype, "nextSibling", { get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_sibling(this.__nodeId, 1)) : null; } });
+    Object.defineProperty(Node.prototype, "textContent", {
+        get: function() { return typeof this.__nodeId === "number" ? __borgor_get_text(this.__nodeId) : ""; },
+        set: function(v) { if (typeof this.__nodeId === "number") __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
+    });
+    Object.defineProperty(Node.prototype, "nodeValue", {
+        get: function() { return (this.nodeType === 3 || this.nodeType === 8) ? __borgor_get_text(this.__nodeId) : null; },
+        set: function(v) { if (this.nodeType === 3 || this.nodeType === 8) __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
+    });
+    Object.defineProperty(CharacterData.prototype, "data", {
+        get: function() { return __borgor_get_text(this.__nodeId); },
+        set: function(v) { __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
+    });
+    Object.defineProperty(CharacterData.prototype, "length", {
+        get: function() { return __borgor_get_text(this.__nodeId).length; }
+    });
+    Node.prototype.appendChild = function(child) {
+        if (child && typeof child.__nodeId === "number") {
+            if (child.__isFragment) {
+                for (const c of child.childNodes) __borgor_append_child(this.__nodeId, c.__nodeId);
+            } else {
+                __borgor_append_child(this.__nodeId, child.__nodeId);
+            }
+        }
+        return child;
+    };
+    Node.prototype.insertBefore = function(newNode, refNode) {
+        if (newNode && typeof newNode.__nodeId === "number") {
+            const refId = refNode && typeof refNode.__nodeId === "number" ? refNode.__nodeId : -1;
+            if (newNode.__isFragment) {
+                for (const c of newNode.childNodes) __borgor_insert_before(this.__nodeId, c.__nodeId, refId);
+            } else {
+                __borgor_insert_before(this.__nodeId, newNode.__nodeId, refId);
+            }
+        }
+        return newNode;
+    };
+    Node.prototype.replaceChild = function(newNode, oldNode) {
+        this.insertBefore(newNode, oldNode);
+        this.removeChild(oldNode);
+        return oldNode;
+    };
+    Node.prototype.cloneNode = function(deep) {
+        return typeof this.__nodeId === "number" ? wrapNode(__borgor_clone_node(this.__nodeId, !!deep)) : null;
+    };
+    Node.prototype.removeChild = function(child) {
+        if (child && typeof child.__nodeId === "number") __borgor_remove_child(this.__nodeId, child.__nodeId);
+        return child;
+    };
+    Node.prototype.hasChildNodes = function() { return this.childNodes.length > 0; };
+    Node.prototype.contains = function(other) {
+        if (!other || typeof other.__nodeId !== "number" || typeof this.__nodeId !== "number") return false;
+        const chain = (__borgor_ancestor_chain(other.__nodeId) || "").split(",").filter(Boolean).map(Number);
+        return chain.indexOf(this.__nodeId) !== -1;
+    };
+    Node.prototype.getRootNode = function() {
+        return this.shadowRoot || g.document;
     };
 
-    g.Node = BorgorElement;
-    g.Element = BorgorElement;
-    g.HTMLElement = BorgorElement;
-    g.SVGElement = BorgorElement;
-    g.DocumentFragment = BorgorElement;
-    g.Text = BorgorElement;
-    g.Comment = BorgorElement;
-    g.CharacterData = BorgorElement;
-    g.EventTarget = BorgorElement;
-    g.Document = Object;
+    // Element + DocumentFragment shared query/children methods
+    function installContainerMethods(proto) {
+        Object.defineProperty(proto, "children", {
+            get: function() { return this.childNodes.filter(function(n) { return n && n.nodeType === 1; }); }
+        });
+        Object.defineProperty(proto, "firstElementChild", { get: function() { const c = this.children; return c.length ? c[0] : null; } });
+        Object.defineProperty(proto, "lastElementChild", { get: function() { const c = this.children; return c.length ? c[c.length - 1] : null; } });
+        Object.defineProperty(proto, "childElementCount", { get: function() { return this.children.length; } });
+        proto.querySelector = function(sel) {
+            const matches = this.querySelectorAll(sel);
+            return matches.length ? matches[0] : null;
+        };
+        proto.querySelectorAll = function(sel) {
+            if (typeof this.__nodeId !== "number") return [];
+            return __borgor_query_within(this.__nodeId, String(sel)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); });
+        };
+        proto.getElementById = function(id) {
+            return this.querySelector("#" + String(id));
+        };
+        proto.append = function() {
+            for (var i = 0; i < arguments.length; i++) {
+                var arg = arguments[i];
+                this.appendChild(typeof arg === "string" ? g.document.createTextNode(arg) : arg);
+            }
+        };
+        proto.prepend = function() {
+            var first = this.firstChild;
+            for (var i = 0; i < arguments.length; i++) {
+                var arg = arguments[i];
+                this.insertBefore(typeof arg === "string" ? g.document.createTextNode(arg) : arg, first);
+            }
+        };
+    }
+    installContainerMethods(Element.prototype);
+    installContainerMethods(DocumentFragment.prototype);
+
+    Object.defineProperty(ShadowRoot.prototype, "innerHTML", {
+        get: function() { return __borgor_get_inner_html(this.__nodeId); },
+        set: function(v) { __borgor_set_html(this.__nodeId, v == null ? "" : String(v)); }
+    });
+    Object.defineProperty(ShadowRoot.prototype, "host", {
+        get: function() { return this.parentNode; }
+    });
+    ShadowRoot.prototype.mode = "open";
+    ShadowRoot.prototype.adoptedStyleSheets = [];
+
+    // Element properties & methods
+    Object.defineProperty(Element.prototype, "tagName", { get: function() { return nodeInfo(this.__nodeId).tagName; } });
+    Object.defineProperty(Element.prototype, "localName", { get: function() { return nodeInfo(this.__nodeId).tagName.toLowerCase(); } });
+    Object.defineProperty(Element.prototype, "nextElementSibling", {
+        get: function() {
+            var cur = this.nextSibling;
+            while (cur && cur.nodeType !== 1) cur = cur.nextSibling;
+            return cur;
+        }
+    });
+    Object.defineProperty(Element.prototype, "previousElementSibling", {
+        get: function() {
+            var cur = this.previousSibling;
+            while (cur && cur.nodeType !== 1) cur = cur.previousSibling;
+            return cur;
+        }
+    });
+    Object.defineProperty(Element.prototype, "innerHTML", {
+        get: function() { return __borgor_get_inner_html(this.__nodeId); },
+        set: function(v) { __borgor_set_html(this.__nodeId, v == null ? "" : String(v)); }
+    });
+    Object.defineProperty(Element.prototype, "outerHTML", {
+        get: function() { return __borgor_get_outer_html(this.__nodeId); }
+    });
+    Object.defineProperty(Element.prototype, "id", {
+        get: function() { return __borgor_get_attr(this.__nodeId, "id") || ""; },
+        set: function(v) { __borgor_set_attr(this.__nodeId, "id", String(v)); }
+    });
+    Object.defineProperty(Element.prototype, "className", {
+        get: function() { return __borgor_get_attr(this.__nodeId, "class") || ""; },
+        set: function(v) { __borgor_set_attr(this.__nodeId, "class", String(v)); }
+    });
+    Object.defineProperty(Element.prototype, "attributes", {
+        get: function() {
+            try {
+                var obj = JSON.parse(__borgor_list_attrs(this.__nodeId));
+                var arr = [];
+                for (var k in obj) {
+                    if (Object.prototype.hasOwnProperty.call(obj, k)) {
+                        arr.push({ name: k, value: obj[k] });
+                    }
+                }
+                return arr;
+            } catch (_e) { return []; }
+        }
+    });
+    Element.prototype.getAttributeNames = function() {
+        return this.attributes.map(function(a) { return a.name; });
+    };
+    Element.prototype.getAttribute = function(k) { return __borgor_get_attr(this.__nodeId, String(k)); };
+    Element.prototype.setAttribute = function(k, v) { __borgor_set_attr(this.__nodeId, String(k), String(v)); };
+    Element.prototype.removeAttribute = function(k) { __borgor_remove_attr(this.__nodeId, String(k)); };
+    Element.prototype.hasAttribute = function(k) { return __borgor_get_attr(this.__nodeId, String(k)) !== null; };
+    Element.prototype.toggleAttribute = function(k, force) {
+        var has = this.hasAttribute(k);
+        if (force === true || (!has && force !== false)) { this.setAttribute(k, ""); return true; }
+        this.removeAttribute(k);
+        return false;
+    };
+    Element.prototype.remove = function() { __borgor_remove_self(this.__nodeId); };
+    Element.prototype.before = function() {
+        var p = this.parentNode;
+        if (!p) return;
+        for (var i = 0; i < arguments.length; i++) {
+            var arg = arguments[i];
+            p.insertBefore(typeof arg === "string" ? g.document.createTextNode(arg) : arg, this);
+        }
+    };
+    Element.prototype.after = function() {
+        var p = this.parentNode;
+        if (!p) return;
+        var next = this.nextSibling;
+        for (var i = 0; i < arguments.length; i++) {
+            var arg = arguments[i];
+            p.insertBefore(typeof arg === "string" ? g.document.createTextNode(arg) : arg, next);
+        }
+    };
+    Element.prototype.replaceWith = function() {
+        this.before.apply(this, arguments);
+        this.remove();
+    };
+    Element.prototype.matches = function(sel) {
+        return __borgor_matches(this.__nodeId, String(sel));
+    };
+    Element.prototype.closest = function(sel) {
+        let cur = this;
+        while (cur && cur.nodeType === 1) {
+            if (cur.matches(sel)) return cur;
+            cur = cur.parentElement;
+        }
+        return null;
+    };
+    Element.prototype.getElementsByTagName = function(tag) {
+        return this.querySelectorAll(String(tag));
+    };
+    Element.prototype.getElementsByClassName = function(cls) {
+        return this.querySelectorAll("." + String(cls).trim().replace(/\s+/g, "."));
+    };
+    Element.prototype.getBoundingClientRect = function() {
+        try { return JSON.parse(__borgor_layout_rect(this.__nodeId)); }
+        catch (_e) { return { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+    };
+    Element.prototype.scrollIntoView = function() {
+        const r = this.getBoundingClientRect();
+        __borgor_scroll_to(0, Math.max(0, r.top));
+    };
+    Element.prototype.attachShadow = function(opts) {
+        if (!this.shadowRoot) {
+            const root = wrapNode(__borgor_create_element("shadow-root"));
+            Object.setPrototypeOf(root, ShadowRoot.prototype);
+            root.mode = (opts && opts.mode) || "open";
+            root.adoptedStyleSheets = [];
+            this.shadowRoot = root;
+            __borgor_append_child(this.__nodeId, root.__nodeId);
+        }
+        return this.shadowRoot;
+    };
+
+    // HTMLElement specific properties & methods
+    Object.defineProperty(HTMLElement.prototype, "innerText", {
+        get: function() { return __borgor_get_text(this.__nodeId); },
+        set: function(v) { __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
+    });
+    Object.defineProperty(HTMLElement.prototype, "value", {
+        get: function() { return __borgor_get_form_value(this.__nodeId); },
+        set: function(v) { __borgor_set_form_value(this.__nodeId, String(v)); }
+    });
+    Object.defineProperty(HTMLElement.prototype, "width", {
+        get: function() { const v = __borgor_get_attr(this.__nodeId, "width"); return v ? Number(v) : 300; },
+        set: function(v) { __borgor_set_attr(this.__nodeId, "width", String(v)); }
+    });
+    Object.defineProperty(HTMLElement.prototype, "height", {
+        get: function() { const v = __borgor_get_attr(this.__nodeId, "height"); return v ? Number(v) : 150; },
+        set: function(v) { __borgor_set_attr(this.__nodeId, "height", String(v)); }
+    });
+    Object.defineProperty(HTMLElement.prototype, "hidden", {
+        get: function() { return this.hasAttribute("hidden"); },
+        set: function(v) { if (v) this.setAttribute("hidden", ""); else this.removeAttribute("hidden"); }
+    });
+    Object.defineProperty(HTMLElement.prototype, "tabIndex", {
+        get: function() { var v = __borgor_get_attr(this.__nodeId, "tabindex"); return v != null ? Number(v) : -1; },
+        set: function(v) { __borgor_set_attr(this.__nodeId, "tabindex", String(v)); }
+    });
+    Object.defineProperty(HTMLElement.prototype, "content", {
+        get: function() {
+            if (this.tagName === "TEMPLATE") {
+                var frag = g.document.createDocumentFragment();
+                var kids = this.childNodes;
+                for (var i = 0; i < kids.length; i++) __borgor_append_child(frag.__nodeId, kids[i].__nodeId);
+                return frag;
+            }
+            return undefined;
+        }
+    });
+    Object.defineProperty(HTMLElement.prototype, "sheet", {
+        get: function() {
+            if (this.tagName === "STYLE" || this.tagName === "LINK") {
+                if (!this.__sheet) this.__sheet = new g.CSSStyleSheet();
+                return this.__sheet;
+            }
+            return null;
+        }
+    });
+    Object.defineProperty(HTMLElement.prototype, "offsetWidth", { get: function() { return Math.round(this.getBoundingClientRect().width); } });
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", { get: function() { return Math.round(this.getBoundingClientRect().height); } });
+    Object.defineProperty(HTMLElement.prototype, "offsetLeft", { get: function() { return Math.round(this.getBoundingClientRect().x); } });
+    Object.defineProperty(HTMLElement.prototype, "offsetTop", { get: function() { return Math.round(this.getBoundingClientRect().y); } });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { get: function() { return Math.round(this.getBoundingClientRect().width); } });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", { get: function() { return Math.round(this.getBoundingClientRect().height); } });
+    HTMLElement.prototype.focus = function() {};
+    HTMLElement.prototype.blur = function() {};
+    HTMLElement.prototype.click = function() {
+        this.dispatchEvent(new g.MouseEvent("click", { bubbles: true, cancelable: true }));
+    };
+    HTMLElement.prototype.getContext = function(kind) {
+        if (String(kind).toLowerCase() === "2d") {
+            const w = this.width || 300;
+            const h = this.height || 150;
+            __borgor_canvas_op(this.__nodeId, '{"op":"init"}', w, h);
+            return makeCanvas2D(this.__nodeId);
+        }
+        return null;
+    };
+    HTMLElement.prototype.play = function() { __borgor_media_cmd(this.__nodeId, "play"); return Promise.resolve(); };
+    HTMLElement.prototype.pause = function() { __borgor_media_cmd(this.__nodeId, "pause"); };
+    HTMLElement.prototype.requestFullscreen = function() { __borgor_media_cmd(this.__nodeId, "fullscreen"); return Promise.resolve(); };
+    HTMLElement.prototype.submit = function() { __borgor_submit_form(this.__nodeId); };
+
+    g.EventTarget = EventTarget;
+    g.Node = Node;
+    g.CharacterData = CharacterData;
+    g.Text = Text;
+    g.Comment = Comment;
+    g.DocumentFragment = DocumentFragment;
+    g.ShadowRoot = ShadowRoot;
+    g.Element = Element;
+    g.HTMLElement = HTMLElement;
+    g.SVGElement = SVGElement;
+    g.Document = Document;
+    g.HTMLDocument = HTMLDocument;
+    ["HTMLTemplateElement", "HTMLImageElement", "HTMLScriptElement", "HTMLLinkElement", "HTMLStyleElement",
+     "HTMLCanvasElement", "HTMLVideoElement", "HTMLAudioElement", "HTMLInputElement", "HTMLFormElement",
+     "HTMLAnchorElement", "HTMLButtonElement", "HTMLDivElement", "HTMLSpanElement", "HTMLIFrameElement"].forEach(function(name) {
+        function SubEl() {}
+        SubEl.prototype = Object.create(HTMLElement.prototype);
+        SubEl.prototype.constructor = SubEl;
+        g[name] = SubEl;
+    });
+    g.Image = function(w, h) {
+        const img = g.document.createElement("img");
+        if (w != null) img.width = w;
+        if (h != null) img.height = h;
+        return img;
+    };
+
+    g.CSSStyleSheet = g.CSSStyleSheet || function() {
+        this.cssRules = [];
+        this.insertRule = function(rule, idx) {
+            var i = typeof idx === "number" ? idx : this.cssRules.length;
+            this.cssRules.splice(i, 0, { cssText: String(rule) });
+            return i;
+        };
+        this.deleteRule = function(idx) { this.cssRules.splice(idx, 1); };
+        this.replaceSync = function(txt) { this.cssRules = [{ cssText: String(txt || "") }]; };
+        this.replace = function(txt) { this.replaceSync(txt); return Promise.resolve(this); };
+    };
+    g.Blob = g.Blob || function(parts, opts) {
+        this._parts = Array.isArray(parts) ? parts : [];
+        this.type = (opts && opts.type) || "";
+        this._text = this._parts.map(function(p) { return typeof p === "string" ? p : ""; }).join("");
+        this.size = this._text.length;
+        this.text = function() { return Promise.resolve(this._text); };
+        this.arrayBuffer = function() {
+            var buf = new ArrayBuffer(this._text.length);
+            var view = new Uint8Array(buf);
+            for (var i = 0; i < this._text.length; i++) view[i] = this._text.charCodeAt(i) & 0xff;
+            return Promise.resolve(buf);
+        };
+        this.slice = function(start, end, type) {
+            return new g.Blob([this._text.slice(start, end)], { type: type || this.type });
+        };
+    };
+    g.File = g.File || function(parts, name, opts) {
+        g.Blob.call(this, parts, opts);
+        this.name = String(name || "");
+        this.lastModified = (opts && opts.lastModified) || Date.now();
+    };
+    g.File.prototype = Object.create(g.Blob.prototype);
+    g.FormData = g.FormData || function() {
+        this._entries = [];
+        this.append = function(k, v) { this._entries.push([String(k), v]); };
+        this.set = function(k, v) { this.delete(k); this.append(k, v); };
+        this.delete = function(k) { this._entries = this._entries.filter(function(e) { return e[0] !== String(k); }); };
+        this.get = function(k) { var f = this._entries.find(function(e) { return e[0] === String(k); }); return f ? f[1] : null; };
+        this.getAll = function(k) { return this._entries.filter(function(e) { return e[0] === String(k); }).map(function(e) { return e[1]; }); };
+        this.has = function(k) { return this._entries.some(function(e) { return e[0] === String(k); }); };
+        this.forEach = function(cb, ctx) { for (var i = 0; i < this._entries.length; i++) cb.call(ctx, this._entries[i][1], this._entries[i][0], this); };
+        this.entries = function() { return this._entries[Symbol.iterator](); };
+    };
+    if (!g.URL.createObjectURL) {
+        var _blobMap = Object.create(null);
+        g.URL.createObjectURL = function(blob) {
+            var id = "blob:" + (g.location.origin || "null") + "/" + Math.random().toString(36).slice(2);
+            _blobMap[id] = blob;
+            return id;
+        };
+        g.URL.revokeObjectURL = function(url) { delete _blobMap[url]; };
+    }
+    g.Range = g.Range || function() {
+        this.setStart = function() {};
+        this.setEnd = function() {};
+        this.selectNode = function() {};
+        this.selectNodeContents = function() {};
+        this.collapse = function() {};
+        this.getBoundingClientRect = function() { return { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; };
+        this.createContextualFragment = function(html) {
+            var div = g.document.createElement("div");
+            div.innerHTML = String(html || "");
+            var frag = g.document.createDocumentFragment();
+            while (div.firstChild) frag.appendChild(div.firstChild);
+            return frag;
+        };
+    };
+    g.getSelection = g.getSelection || function() {
+        return { rangeCount: 0, removeAllRanges: function() {}, addRange: function() {}, toString: function() { return ""; } };
+    };
+    g.DOMParser = g.DOMParser || function() {
+        this.parseFromString = function(str) {
+            var container = g.document.createElement("html");
+            container.innerHTML = String(str || "");
+            return {
+                documentElement: container,
+                body: container.querySelector("body") || container,
+                head: container.querySelector("head") || container,
+                querySelector: function(s) { return container.querySelector(s); },
+                querySelectorAll: function(s) { return container.querySelectorAll(s); },
+                getElementById: function(id) { return container.getElementById(id); }
+            };
+        };
+    };
+    g.XMLSerializer = g.XMLSerializer || function() {
+        this.serializeToString = function(node) { return (node && (node.outerHTML || node.textContent)) || ""; };
+    };
 
     g.screen = g.screen || {
         width: Math.round(g.innerWidth || 1280),
@@ -1291,7 +1670,7 @@
     g.getComputedStyle = function(el) {
         return el && el.style ? el.style : { getPropertyValue: function() { return ""; } };
     };
-    g.CSS = g.CSS || { supports: function() { return false; } };
+    g.CSS = g.CSS || { supports: function() { return false; }, escape: function(s) { return String(s).replace(/([^\w-])/g, "\\$1"); } };
     g.MessageChannel = g.MessageChannel || function() {
         var p1 = { onmessage: null, postMessage: function(d) { g.queueMicrotask(function() { if (p2.onmessage) p2.onmessage({ data: d }); }); } };
         var p2 = { onmessage: null, postMessage: function(d) { g.queueMicrotask(function() { if (p1.onmessage) p1.onmessage({ data: d }); }); } };
@@ -1316,10 +1695,24 @@
         };
     };
 
+    const _svgTags = { svg: 1, path: 1, circle: 1, rect: 1, g: 1, polygon: 1, polyline: 1, line: 1, defs: 1, use: 1 };
     g.__borgor_elements = Object.create(null);
     function wrapNode(id) {
         if (id < 0) return null;
-        if (!g.__borgor_elements[id]) g.__borgor_elements[id] = new BorgorElement(id);
+        if (!g.__borgor_elements[id]) {
+            var el = new BorgorElement(id);
+            var info = nodeInfo(id);
+            if (info.nodeType === 3) Object.setPrototypeOf(el, Text.prototype);
+            else if (info.nodeType === 8) Object.setPrototypeOf(el, Comment.prototype);
+            else if (info.tagName === "SHADOW-ROOT") Object.setPrototypeOf(el, ShadowRoot.prototype);
+            else if (info.tagName === "BORGOR-FRAGMENT") {
+                el.__isFragment = true;
+                Object.setPrototypeOf(el, DocumentFragment.prototype);
+            } else if (_svgTags[info.tagName.toLowerCase()]) {
+                Object.setPrototypeOf(el, SVGElement.prototype);
+            }
+            g.__borgor_elements[id] = el;
+        }
         return g.__borgor_elements[id];
     }
     g.__borgor_wrap = wrapNode;
@@ -1328,23 +1721,85 @@
         if (el) el.dispatchEvent(new g.Event(evType, { bubbles: true, cancelable: true }));
     };
 
-    g.document = {
+    g.NodeFilter = {
+        SHOW_ALL: -1,
+        SHOW_ELEMENT: 1,
+        SHOW_ATTRIBUTE: 2,
+        SHOW_TEXT: 4,
+        SHOW_CDATA_SECTION: 8,
+        SHOW_ENTITY_REFERENCE: 16,
+        SHOW_ENTITY: 32,
+        SHOW_PROCESSING_INSTRUCTION: 64,
+        SHOW_COMMENT: 128,
+        SHOW_DOCUMENT: 256,
+        SHOW_DOCUMENT_TYPE: 512,
+        SHOW_DOCUMENT_FRAGMENT: 1024,
+        FILTER_ACCEPT: 1,
+        FILTER_REJECT: 2,
+        FILTER_SKIP: 3
+    };
+
+    function makeTreeWalker(root, whatToShow, filter) {
+        var nodes = [];
+        var showMask = whatToShow === undefined ? -1 : Number(whatToShow);
+        function visit(n) {
+            if (!n) return;
+            var nt = n.nodeType;
+            var bit = nt === 1 ? 1 : (nt === 3 ? 4 : (nt === 8 ? 128 : (nt === 9 ? 256 : (nt === 11 ? 1024 : 0))));
+            var accepted = (showMask === -1 || (showMask & bit) !== 0);
+            if (accepted && filter) {
+                var res = typeof filter === "function" ? filter(n) : (typeof filter.acceptNode === "function" ? filter.acceptNode(n) : 1);
+                if (res === 2) return;
+                accepted = (res === 1);
+            }
+            if (accepted && n !== root) nodes.push(n);
+            var kids = n.childNodes || [];
+            for (var i = 0; i < kids.length; i++) visit(kids[i]);
+        }
+        visit(root);
+        var idx = -1;
+        return {
+            root: root,
+            currentNode: root,
+            whatToShow: showMask,
+            filter: filter || null,
+            nextNode: function() {
+                if (idx + 1 < nodes.length) {
+                    idx++;
+                    this.currentNode = nodes[idx];
+                    return this.currentNode;
+                }
+                return null;
+            },
+            previousNode: function() {
+                if (idx - 1 >= 0) {
+                    idx--;
+                    this.currentNode = nodes[idx];
+                    return this.currentNode;
+                }
+                return null;
+            }
+        };
+    }
+
+    g.document = Object.create(HTMLDocument.prototype);
+    Object.assign(g.document, {
         readyState: "interactive",
         compatMode: "CSS1Compat",
         visibilityState: "visible",
         hidden: false,
         cookie: "",
         currentScript: null,
-        get ownerDocument() { return g.document; },
-        get title() { return __borgor_get_title(); },
-        set title(v) { __borgor_set_title(String(v)); },
-        get URL() { return __borgor_get_url(); },
-        get body() { return wrapNode(__borgor_query("body")); },
-        get head() { return wrapNode(__borgor_query("head")); },
-        get documentElement() { return wrapNode(__borgor_query("html")); },
-        get activeElement() { return wrapNode(__borgor_query("body")); },
-        get scripts() { return g.document.querySelectorAll("script"); },
+        styleSheets: [],
+        adoptedStyleSheets: [],
+        implementation: {
+            createHTMLDocument: function(title) {
+                var parser = new g.DOMParser();
+                return parser.parseFromString("<html><head><title>" + String(title || "") + "</title></head><body></body></html>", "text/html");
+            }
+        },
         hasFocus: function() { return true; },
+        execCommand: function() { return false; },
         getElementById: function(id) { return wrapNode(__borgor_query("#" + id)); },
         querySelector: function(sel) { return wrapNode(__borgor_query(String(sel))); },
         querySelectorAll: function(sel) {
@@ -1354,7 +1809,7 @@
             return __borgor_query_all(String(tag)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); });
         },
         getElementsByClassName: function(cls) {
-            return __borgor_query_all("." + String(cls)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); });
+            return __borgor_query_all("." + String(cls).trim().replace(/\s+/g, ".")).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); });
         },
         createElement: function(tag) { return wrapNode(__borgor_create_element(String(tag))); },
         createElementNS: function(_ns, tag) { return wrapNode(__borgor_create_element(String(tag))); },
@@ -1362,20 +1817,61 @@
         createComment: function(_txt) {
             const c = wrapNode(__borgor_create_text(""));
             c.__isComment = true;
+            Object.setPrototypeOf(c, Comment.prototype);
             return c;
         },
         createDocumentFragment: function() {
             const f = wrapNode(__borgor_create_element("borgor-fragment"));
             f.__isFragment = true;
+            Object.setPrototypeOf(f, DocumentFragment.prototype);
             return f;
         },
-        createEvent: function(kind) { return new g.Event(kind || "Event", { bubbles: true, cancelable: true }); },
+        createRange: function() { return new g.Range(); },
+        createTreeWalker: function(root, whatToShow, filter) {
+            return makeTreeWalker(root, whatToShow, filter);
+        },
+        createNodeIterator: function(root, whatToShow, filter) {
+            return makeTreeWalker(root, whatToShow, filter);
+        },
+        createEvent: function(kind) {
+            var k = String(kind || "Event").toLowerCase();
+            if (k === "customevent") return new g.CustomEvent("", { bubbles: false, cancelable: false });
+            if (k === "mouseevent" || k === "mouseevents") return new g.MouseEvent("", { bubbles: false, cancelable: false });
+            if (k === "keyboardevent" || k === "keyboardevents") return new g.KeyboardEvent("", { bubbles: false, cancelable: false });
+            if (k === "uievent" || k === "uievents") return new g.UIEvent("", { bubbles: false, cancelable: false });
+            return new g.Event("", { bubbles: false, cancelable: false });
+        },
         adoptNode: function(n) { return n; },
         importNode: function(n, deep) { return n && n.cloneNode ? n.cloneNode(deep) : n; },
         addEventListener: g.addEventListener,
         removeEventListener: g.removeEventListener,
         dispatchEvent: g.dispatchEvent
-    };
+    });
+    Object.defineProperty(Node.prototype, "baseURI", {
+        get: function() { return __borgor_get_url(); }
+    });
+    g.Window = g.Window || function() {};
+    g.Navigator = g.Navigator || function() {};
+    g.Location = g.Location || function() {};
+    g.History = g.History || function() {};
+    g.NodeList = g.NodeList || Array;
+    g.HTMLCollection = g.HTMLCollection || Array;
+
+    Object.defineProperties(g.document, {
+        ownerDocument: { get: function() { return g.document; } },
+        title: { get: function() { return __borgor_get_title(); }, set: function(v) { __borgor_set_title(String(v)); } },
+        URL: { get: function() { return __borgor_get_url(); } },
+        documentURI: { get: function() { return __borgor_get_url(); } },
+        baseURI: { get: function() { return __borgor_get_url(); } },
+        domain: { get: function() { return g.location.hostname; } },
+        referrer: { get: function() { return ""; } },
+        body: { get: function() { return wrapNode(__borgor_query("body")); } },
+        head: { get: function() { return wrapNode(__borgor_query("head")); } },
+        documentElement: { get: function() { return wrapNode(__borgor_query("html")); } },
+        scrollingElement: { get: function() { return wrapNode(__borgor_query("html")); } },
+        activeElement: { get: function() { return wrapNode(__borgor_query("body")); } },
+        scripts: { get: function() { return g.document.querySelectorAll("script"); } }
+    });
 
     g.__borgor_modules = Object.create(null);
 })(globalThis);

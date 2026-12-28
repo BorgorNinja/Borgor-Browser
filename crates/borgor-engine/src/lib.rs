@@ -235,9 +235,14 @@ struct TabSession {
     history_idx: usize,
     is_loading: bool,
     zoom: f64,
-    author_css: Vec<String>,
+    external_css: Vec<(String, String)>,
+    fetched_css_urls: HashSet<String>,
+    csp_scripts: Option<Vec<String>>,
+    executed_script_nodes: HashSet<NodeId>,
+    fetched_scripts: HashMap<String, String>,
     images: Arc<HashMap<String, DecodedImage>>,
     image_sizes: HashMap<String, (f32, f32)>,
+    failed_image_urls: HashSet<String>,
     svg_cache: Arc<HashMap<String, DecodedImage>>,
     video_frames: HashMap<NodeId, DecodedImage>,
     canvas_frames: HashMap<NodeId, DecodedImage>,
@@ -269,9 +274,14 @@ impl TabSession {
             history_idx: 0,
             is_loading: false,
             zoom,
-            author_css: Vec::new(),
+            external_css: Vec::new(),
+            fetched_css_urls: HashSet::new(),
+            csp_scripts: None,
+            executed_script_nodes: HashSet::new(),
+            fetched_scripts: HashMap::new(),
             images: Arc::new(HashMap::new()),
             image_sizes: HashMap::new(),
+            failed_image_urls: HashSet::new(),
             svg_cache: Arc::new(HashMap::new()),
             video_frames: HashMap::new(),
             canvas_frames: HashMap::new(),
@@ -1111,6 +1121,9 @@ fn pump_active_tab(ctx: &mut EngineContext, emit: &impl Fn(EngineEvent)) {
     }
 
     if dirty_dom {
+        if ctx.settings.javascript_enabled {
+            execute_pending_dom_scripts(ctx, idx);
+        }
         relayout_tab(ctx, idx);
         emit_sync(ctx, emit, "");
     } else if dirty_video || dirty_canvas {
@@ -1140,25 +1153,91 @@ fn parse_csp_script_src(csp_header: Option<&str>, doc: &Document) -> Option<Vec<
         if let Some(name) = parts.next()
             && name.eq_ignore_ascii_case("script-src")
         {
-            return Some(parts.map(|s| s.to_ascii_lowercase()).collect());
+            return Some(parts.map(str::to_string).collect());
         }
     }
     None
 }
 
+fn csp_matches_source_expr(token: &str, url_str: &str, su: &Url) -> bool {
+    let clean = token.trim_matches('\'').to_ascii_lowercase();
+    if clean.is_empty() || clean == "self" || clean == "none" || clean.starts_with("nonce-") {
+        return false;
+    }
+    let scheme_tok = format!("{}:", su.scheme().to_ascii_lowercase());
+    if clean == scheme_tok {
+        return true;
+    }
+    let host = su.host_str().unwrap_or("").to_ascii_lowercase();
+    if clean == host {
+        return true;
+    }
+    if let Some(suf) = clean.strip_prefix("*.") {
+        return host == suf || host.ends_with(&format!(".{suf}"));
+    }
+    if let Some((tok_scheme, rest)) = clean.split_once("://") {
+        if !su.scheme().eq_ignore_ascii_case(tok_scheme) {
+            return false;
+        }
+        let (tok_host_port, tok_path) = rest.split_once('/').unwrap_or((rest, ""));
+        let tok_host = tok_host_port.split(':').next().unwrap_or(tok_host_port);
+        let host_ok = if let Some(suf) = tok_host.strip_prefix("*.") {
+            host == suf || host.ends_with(&format!(".{suf}"))
+        } else {
+            host == tok_host
+        };
+        if !host_ok {
+            return false;
+        }
+        if !tok_path.is_empty() {
+            return su
+                .path()
+                .to_ascii_lowercase()
+                .starts_with(&format!("/{tok_path}"));
+        }
+        return true;
+    }
+    url_str.to_ascii_lowercase().starts_with(&clean)
+}
+
+#[allow(dead_code)]
 fn csp_allows_script(
     script_src: Option<&[String]>,
     page_url: &str,
     src_url: Option<&str>,
 ) -> bool {
+    csp_allows_script_with_nonce(script_src, page_url, src_url, None, false)
+}
+
+fn csp_allows_script_with_nonce(
+    script_src: Option<&[String]>,
+    page_url: &str,
+    src_url: Option<&str>,
+    nonce: Option<&str>,
+    is_dynamic: bool,
+) -> bool {
     let Some(tokens) = script_src else {
         return true;
     };
-    if tokens.iter().any(|t| t == "'none'") {
+    if tokens.iter().any(|t| t.eq_ignore_ascii_case("'none'")) {
         return false;
     }
+    if let Some(n) = nonce
+        && !n.is_empty()
+        && tokens.iter().any(|t| {
+            let trimmed = t.trim_matches('\'');
+            trimmed.strip_prefix("nonce-") == Some(n)
+        })
+    {
+        return true;
+    }
+    if is_dynamic && tokens.iter().any(|t| t.eq_ignore_ascii_case("'strict-dynamic'")) {
+        return src_url.is_some();
+    }
     match src_url {
-        None => tokens.iter().any(|t| t == "'unsafe-inline'" || t == "*"),
+        None => tokens
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("'unsafe-inline'") || t == "*"),
         Some(url_str) => {
             if tokens.iter().any(|t| t == "*") {
                 return true;
@@ -1169,16 +1248,13 @@ fn csp_allows_script(
                 .as_ref()
                 .zip(src_u.as_ref())
                 .is_some_and(|(a, b)| a.origin() == b.origin());
-            if same_origin && tokens.iter().any(|t| t == "'self'") {
+            if same_origin && tokens.iter().any(|t| t.eq_ignore_ascii_case("'self'")) {
                 return true;
             }
             if let Some(ref su) = src_u {
-                let host = su.host_str().unwrap_or("").to_ascii_lowercase();
-                let scheme_tok = format!("{}:", su.scheme().to_ascii_lowercase());
-                tokens.iter().any(|t| {
-                    let clean = t.trim_matches('\'');
-                    clean == scheme_tok || clean == host || url_str.to_ascii_lowercase().starts_with(clean)
-                })
+                tokens
+                    .iter()
+                    .any(|t| csp_matches_source_expr(t, url_str, su))
             } else {
                 false
             }
@@ -1335,18 +1411,15 @@ fn load_html_document_into_tab(
 ) {
     let doc = Document::parse_html(&html, &resolved_url);
     let csp_scripts = parse_csp_script_src(csp_header.as_deref(), &doc);
-    let (inline_css, link_css_urls) = doc.collect_stylesheets();
-    let css_list: Vec<String> = link_css_urls.into_iter().take(32).collect();
-    let mut author_css = inline_css;
-    for (_, res) in ctx.net.fetch_many(&css_list) {
-        if let Ok(r) = res {
-            author_css.push(r.as_text());
-        }
-    }
+    let (_inline_css, link_css_urls) = doc.collect_stylesheets();
+    let css_list: Vec<String> = link_css_urls.into_iter().take(40).collect();
+    let mut fetched_css_urls = HashSet::new();
+    let external_css = fetch_css_with_imports(&ctx.net, &css_list, &mut fetched_css_urls);
 
     // Fetch and decode <img> assets concurrently
     let mut images = HashMap::new();
     let mut image_sizes = HashMap::new();
+    let mut failed_image_urls = HashSet::new();
     let mut net_img_urls = Vec::new();
     for img_url in doc.collect_image_urls().into_iter().take(64) {
         if let Some(p) = img_url.strip_prefix("file://") {
@@ -1355,6 +1428,8 @@ fn load_html_document_into_tab(
             {
                 image_sizes.insert(img_url.clone(), (decoded.width as f32, decoded.height as f32));
                 images.insert(img_url, decoded);
+            } else {
+                failed_image_urls.insert(img_url);
             }
         } else {
             net_img_urls.push(img_url);
@@ -1366,17 +1441,56 @@ fn load_html_document_into_tab(
         {
             image_sizes.insert(img_url.clone(), (decoded.width as f32, decoded.height as f32));
             images.insert(img_url, decoded);
+        } else {
+            failed_image_urls.insert(img_url);
         }
     }
 
-    // Collect scripts & external script map before mutating JS session
+    // Collect scripts, modulepreloads & external script map before mutating JS session
     let scripts = doc.collect_scripts();
-    let script_urls: Vec<String> = scripts
+    let module_preloads = doc.collect_module_preloads();
+    let mut executed_script_nodes = HashSet::new();
+    let script_nonces: HashMap<NodeId, Option<String>> = scripts
         .iter()
-        .filter_map(|s| s.src.clone())
-        .filter(|u| csp_allows_script(csp_scripts.as_deref(), &resolved_url, Some(u)))
+        .map(|sc| {
+            let nonce = doc
+                .node(sc.node_id)
+                .as_element()
+                .and_then(|e| e.get_attr("nonce"))
+                .map(str::to_string);
+            (sc.node_id, nonce)
+        })
+        .collect();
+    let mut script_urls: Vec<String> = scripts
+        .iter()
+        .filter_map(|sc| {
+            let src = sc.src.as_ref()?;
+            let nonce = script_nonces.get(&sc.node_id).and_then(|n| n.as_deref());
+            csp_allows_script_with_nonce(
+                csp_scripts.as_deref(),
+                &resolved_url,
+                Some(src),
+                nonce,
+                false,
+            )
+            .then(|| src.clone())
+        })
         .take(64)
         .collect();
+    let mut seen_scripts: HashSet<String> = script_urls.iter().cloned().collect();
+    for preload_u in module_preloads.into_iter().take(256) {
+        if seen_scripts.insert(preload_u.clone())
+            && csp_allows_script_with_nonce(
+                csp_scripts.as_deref(),
+                &resolved_url,
+                Some(&preload_u),
+                None,
+                false,
+            )
+        {
+            script_urls.push(preload_u);
+        }
+    }
     let mut fetched_scripts: HashMap<String, String> = HashMap::new();
     for (u, res) in ctx.net.fetch_many(&script_urls) {
         if let Ok(r) = res {
@@ -1415,9 +1529,14 @@ fn load_html_document_into_tab(
     tab.url = resolved_url.clone();
     tab.raw_html = html;
     tab.title = initial_title;
-    tab.author_css = author_css;
+    tab.external_css = external_css;
+    tab.fetched_css_urls = fetched_css_urls;
+    tab.csp_scripts = csp_scripts.clone();
+    tab.executed_script_nodes.clear();
+    tab.fetched_scripts = fetched_scripts.clone();
     tab.images = Arc::new(images);
     tab.image_sizes = image_sizes;
+    tab.failed_image_urls = failed_image_urls;
     tab.svg_cache = Arc::new(HashMap::new());
     tab.scroll_x = 0.0;
     tab.scroll_y = 0.0;
@@ -1486,26 +1605,48 @@ fn load_html_document_into_tab(
 
                 if ctx.settings.javascript_enabled {
                     let net_for_mod = ctx.net.clone();
+                    let mod_cache: std::cell::RefCell<HashMap<String, Option<String>>> =
+                        std::cell::RefCell::new(
+                            fetched_scripts
+                                .iter()
+                                .map(|(k, v)| (k.clone(), Some(v.clone())))
+                                .collect(),
+                        );
                     let mod_resolver = |dep_url: &str| -> Option<String> {
-                        if !csp_allows_script(csp_scripts.as_deref(), &resolved_url, Some(dep_url)) {
+                        if let Some(cached) = mod_cache.borrow().get(dep_url) {
+                            return cached.clone();
+                        }
+                        if !csp_allows_script_with_nonce(
+                            csp_scripts.as_deref(),
+                            &resolved_url,
+                            Some(dep_url),
+                            None,
+                            true,
+                        ) {
+                            mod_cache.borrow_mut().insert(dep_url.to_string(), None);
                             return None;
                         }
-                        if let Some(cached) = fetched_scripts.get(dep_url) {
-                            return Some(cached.clone());
-                        }
-                        net_for_mod.fetch(dep_url, false).ok().map(|r| r.as_text())
+                        let fetched = net_for_mod.fetch(dep_url, false).ok().map(|r| r.as_text());
+                        mod_cache
+                            .borrow_mut()
+                            .insert(dep_url.to_string(), fetched.clone());
+                        fetched
                     };
                     let mut deferred_scripts = Vec::new();
                     for sc in scripts {
+                        executed_script_nodes.insert(sc.node_id);
                         if sc.is_defer && sc.src.is_some() {
                             deferred_scripts.push(sc);
                             continue;
                         }
+                        let nonce = script_nonces.get(&sc.node_id).and_then(|n| n.as_deref());
                         if let Some(src_url) = sc.src {
-                            if csp_allows_script(
+                            if csp_allows_script_with_nonce(
                                 csp_scripts.as_deref(),
                                 &resolved_url,
                                 Some(&src_url),
+                                nonce,
+                                false,
                             ) && let Some(code) = fetched_scripts.get(&src_url)
                             {
                                 if sc.is_module {
@@ -1515,7 +1656,13 @@ fn load_html_document_into_tab(
                                 }
                             }
                         } else if !sc.inline_code.trim().is_empty()
-                            && csp_allows_script(csp_scripts.as_deref(), &resolved_url, None)
+                            && csp_allows_script_with_nonce(
+                                csp_scripts.as_deref(),
+                                &resolved_url,
+                                None,
+                                nonce,
+                                false,
+                            )
                         {
                             if sc.is_module {
                                 let _ = session.evaluate_module(
@@ -1529,7 +1676,15 @@ fn load_html_document_into_tab(
                         }
                     }
                     for sc in deferred_scripts {
+                        let nonce = script_nonces.get(&sc.node_id).and_then(|n| n.as_deref());
                         if let Some(src_url) = sc.src
+                            && csp_allows_script_with_nonce(
+                                csp_scripts.as_deref(),
+                                &resolved_url,
+                                Some(&src_url),
+                                nonce,
+                                false,
+                            )
                             && let Some(code) = fetched_scripts.get(&src_url)
                         {
                             if sc.is_module {
@@ -1550,10 +1705,14 @@ fn load_html_document_into_tab(
                     session.fire_document_ready();
                     session.pump_due_timers();
                 }
+                tab.executed_script_nodes = executed_script_nodes;
                 tab.js = Some(session);
+                if ctx.settings.javascript_enabled {
+                    execute_pending_dom_scripts(ctx, idx);
+                }
             }
             Err(_) => {
-                tab.js = None;
+                ctx.tabs[idx].js = None;
             }
         }
     }
@@ -1561,11 +1720,222 @@ fn load_html_document_into_tab(
     // Start GStreamer media pipelines for <video> / <audio>
     for (nid, media_url, autoplay, muted) in media_entries {
         if let Ok(player) = MediaPlayer::open_uri(&media_url, autoplay, muted) {
-            tab.media_players.insert(nid, player);
+            ctx.tabs[idx].media_players.insert(nid, player);
         }
     }
 
     relayout_tab(ctx, idx);
+}
+
+fn extract_css_import_urls(css: &str, base_url: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(base) = Url::parse(base_url) else {
+        return out;
+    };
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+    while i + 7 <= bytes.len() {
+        if bytes[i..i + 7].eq_ignore_ascii_case(b"@import") {
+            let after = &css[i + 7..];
+            let trimmed = after.trim_start();
+            let raw_url = if let Some(rest) = trimmed.strip_prefix("url(").or_else(|| trimmed.strip_prefix("URL(")) {
+                rest.split(')').next().map(|s| s.trim().trim_matches('"').trim_matches('\''))
+            } else if let Some(rest) = trimmed.strip_prefix('"') {
+                rest.split('"').next()
+            } else if let Some(rest) = trimmed.strip_prefix('\'') {
+                rest.split('\'').next()
+            } else {
+                None
+            };
+            if let Some(u) = raw_url
+                && !u.is_empty()
+                && !u.starts_with("data:")
+                && let Ok(joined) = base.join(u)
+            {
+                out.push(joined.to_string());
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn rewrite_css_relative_urls(css: &str, base_url: &str) -> String {
+    let Ok(base) = Url::parse(base_url) else {
+        return css.to_string();
+    };
+    let mut out = String::with_capacity(css.len());
+    let mut pos = 0usize;
+    let lower = css.to_ascii_lowercase();
+    while let Some(rel) = lower[pos..].find("url(") {
+        let start = pos + rel;
+        out.push_str(&css[pos..start]);
+        let after = &css[start + 4..];
+        if let Some(close_rel) = after.find(')') {
+            let inner = after[..close_rel].trim();
+            let unquoted = inner.trim_matches('"').trim_matches('\'').trim();
+            if !unquoted.is_empty()
+                && !unquoted.starts_with('#')
+                && !unquoted.starts_with("data:")
+                && !unquoted.starts_with("blob:")
+                && !unquoted.starts_with("http://")
+                && !unquoted.starts_with("https://")
+                && let Ok(joined) = base.join(unquoted)
+            {
+                out.push_str("url(\"");
+                out.push_str(joined.as_str());
+                out.push_str("\")");
+            } else {
+                out.push_str(&css[start..start + 4 + close_rel + 1]);
+            }
+            pos = start + 4 + close_rel + 1;
+        } else {
+            out.push_str(&css[start..]);
+            pos = css.len();
+            break;
+        }
+    }
+    out.push_str(&css[pos..]);
+    out
+}
+
+fn fetch_css_with_imports(
+    net: &NetworkClient,
+    urls: &[String],
+    fetched: &mut HashSet<String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pending: Vec<(String, u8)> = urls
+        .iter()
+        .filter(|u| fetched.insert((*u).clone()))
+        .map(|u| (u.clone(), 0))
+        .collect();
+    let mut depth = 0u8;
+    while !pending.is_empty() && depth <= 2 && out.len() < 48 {
+        let batch: Vec<String> = pending.iter().map(|(u, _)| u.clone()).take(32).collect();
+        pending.clear();
+        let results = net.fetch_many(&batch);
+        let mut next_imports = Vec::new();
+        for (req_url, res) in results {
+            if let Ok(r) = res {
+                let raw = r.as_text();
+                let imports = extract_css_import_urls(&raw, &r.final_url);
+                for imp in imports {
+                    if fetched.insert(imp.clone()) {
+                        next_imports.push((imp, depth + 1));
+                    }
+                }
+                let rewritten = rewrite_css_relative_urls(&raw, &r.final_url);
+                out.push((req_url, rewritten));
+            }
+        }
+        depth += 1;
+        pending = next_imports;
+    }
+    out
+}
+
+fn execute_pending_dom_scripts(ctx: &mut EngineContext, idx: usize) {
+    for _wave in 0..2 {
+        let (pending_scripts, csp_scripts, page_url, nonces) = {
+            let tab = &mut ctx.tabs[idx];
+            let Some(ref js) = tab.js else {
+                return;
+            };
+            let state_arc = js.state();
+            let Ok(st) = state_arc.lock() else {
+                return;
+            };
+            let all_scripts = st.doc.collect_scripts();
+            let mut pending = Vec::new();
+            let mut nonce_map = HashMap::new();
+            for sc in all_scripts {
+                if tab.executed_script_nodes.insert(sc.node_id) {
+                    let nonce = st
+                        .doc
+                        .node(sc.node_id)
+                        .as_element()
+                        .and_then(|e| e.get_attr("nonce"))
+                        .map(str::to_string);
+                    nonce_map.insert(sc.node_id, nonce);
+                    pending.push(sc);
+                }
+            }
+            (pending, tab.csp_scripts.clone(), tab.url.clone(), nonce_map)
+        };
+        if pending_scripts.is_empty() {
+            break;
+        }
+        let to_fetch: Vec<String> = pending_scripts
+            .iter()
+            .filter_map(|sc| {
+                let u = sc.src.as_ref()?;
+                if ctx.tabs[idx].fetched_scripts.contains_key(u) {
+                    return None;
+                }
+                let nonce = nonces.get(&sc.node_id).and_then(|n| n.as_deref());
+                csp_allows_script_with_nonce(csp_scripts.as_deref(), &page_url, Some(u), nonce, true)
+                    .then(|| u.clone())
+            })
+            .take(32)
+            .collect();
+        if !to_fetch.is_empty() {
+            for (u, res) in ctx.net.fetch_many(&to_fetch) {
+                if let Ok(r) = res {
+                    ctx.tabs[idx].fetched_scripts.insert(u, r.as_text());
+                }
+            }
+        }
+        let tab = &mut ctx.tabs[idx];
+        let Some(ref mut js) = tab.js else {
+            return;
+        };
+        let net_for_mod = ctx.net.clone();
+        let fetched_clone = tab.fetched_scripts.clone();
+        let mod_resolver = |dep_url: &str| -> Option<String> {
+            if !csp_allows_script_with_nonce(
+                csp_scripts.as_deref(),
+                &page_url,
+                Some(dep_url),
+                None,
+                true,
+            ) {
+                return None;
+            }
+            if let Some(cached) = fetched_clone.get(dep_url) {
+                return Some(cached.clone());
+            }
+            net_for_mod.fetch(dep_url, false).ok().map(|r| r.as_text())
+        };
+        for sc in pending_scripts {
+            let nonce = nonces.get(&sc.node_id).and_then(|n| n.as_deref());
+            if let Some(src_url) = sc.src {
+                if csp_allows_script_with_nonce(
+                    csp_scripts.as_deref(),
+                    &page_url,
+                    Some(&src_url),
+                    nonce,
+                    true,
+                ) && let Some(code) = tab.fetched_scripts.get(&src_url)
+                {
+                    if sc.is_module {
+                        let _ = js.evaluate_module(code, &src_url, &mod_resolver);
+                    } else {
+                        let _ = js.evaluate(code, &src_url);
+                    }
+                }
+            } else if !sc.inline_code.trim().is_empty()
+                && csp_allows_script_with_nonce(csp_scripts.as_deref(), &page_url, None, nonce, true)
+            {
+                if sc.is_module {
+                    let _ = js.evaluate_module(&sc.inline_code, &page_url, &mod_resolver);
+                } else {
+                    let _ = js.evaluate(&sc.inline_code, &page_url);
+                }
+            }
+        }
+        js.pump_due_timers();
+    }
 }
 
 fn decode_or_svg(bytes: &[u8]) -> Option<DecodedImage> {
@@ -1599,7 +1969,63 @@ fn relayout_tab(ctx: &mut EngineContext, idx: usize) {
         tab.title = title_now;
     }
 
-    let css_refs: Vec<&str> = tab.author_css.iter().map(String::as_str).collect();
+    let (dynamic_inline_css, link_css_urls) = doc_snapshot.collect_stylesheets();
+    let missing_css: Vec<String> = link_css_urls
+        .into_iter()
+        .filter(|u| !tab.fetched_css_urls.contains(u))
+        .take(16)
+        .collect();
+    if !missing_css.is_empty() {
+        let fetched = fetch_css_with_imports(&ctx.net, &missing_css, &mut tab.fetched_css_urls);
+        tab.external_css.extend(fetched);
+    }
+
+    // Fetch any newly injected <img> elements
+    let missing_imgs: Vec<String> = doc_snapshot
+        .collect_image_urls()
+        .into_iter()
+        .filter(|u| !tab.images.contains_key(u) && !tab.failed_image_urls.contains(u))
+        .take(32)
+        .collect();
+    if !missing_imgs.is_empty() {
+        let mut net_imgs = Vec::new();
+        let img_map = Arc::make_mut(&mut tab.images);
+        for u in missing_imgs {
+            if let Some(p) = u.strip_prefix("file://") {
+                if let Ok(bytes) = fs::read(p)
+                    && let Some(decoded) = decode_or_svg(&bytes)
+                {
+                    tab.image_sizes
+                        .insert(u.clone(), (decoded.width as f32, decoded.height as f32));
+                    img_map.insert(u, decoded);
+                } else {
+                    tab.failed_image_urls.insert(u);
+                }
+            } else {
+                net_imgs.push(u);
+            }
+        }
+        if !net_imgs.is_empty() {
+            for (u, res) in ctx.net.fetch_many(&net_imgs) {
+                if let Ok(r) = res
+                    && let Some(decoded) = decode_or_svg(&r.bytes)
+                {
+                    tab.image_sizes
+                        .insert(u.clone(), (decoded.width as f32, decoded.height as f32));
+                    img_map.insert(u, decoded);
+                } else {
+                    tab.failed_image_urls.insert(u);
+                }
+            }
+        }
+    }
+
+    let css_refs: Vec<&str> = tab
+        .external_css
+        .iter()
+        .map(|(_, css)| css.as_str())
+        .chain(dynamic_inline_css.iter().map(String::as_str))
+        .collect();
     let style_cfg = StyleConfig {
         viewport_width: vw,
         viewport_height: vh,
@@ -1636,6 +2062,32 @@ fn relayout_tab(ctx: &mut EngineContext, idx: usize) {
         vw,
         vh,
     ));
+
+    // Fetch CSS background-image URLs discovered during layout
+    let missing_bg_imgs: Vec<String> = layout
+        .boxes
+        .iter()
+        .filter_map(|bx| bx.background_image_url.as_ref())
+        .filter(|u| !tab.images.contains_key(*u) && !tab.failed_image_urls.contains(*u))
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .take(32)
+        .collect();
+    if !missing_bg_imgs.is_empty() {
+        let img_map = Arc::make_mut(&mut tab.images);
+        for (u, res) in ctx.net.fetch_many(&missing_bg_imgs) {
+            if let Ok(r) = res
+                && let Some(decoded) = decode_or_svg(&r.bytes)
+            {
+                tab.image_sizes
+                    .insert(u.clone(), (decoded.width as f32, decoded.height as f32));
+                img_map.insert(u, decoded);
+            } else {
+                tab.failed_image_urls.insert(u);
+            }
+        }
+    }
 
     // Sync canvas pixels and bounding client rects back to JS state
     if let Some(ref js) = tab.js
@@ -2062,5 +2514,57 @@ mod tests {
             "https://app.example.com/index.html",
             Some("https://evil.example.net/x.js"),
         ));
+
+        let yt_csp = parse_csp_script_src(
+            Some("script-src 'nonce-AbCd123' 'strict-dynamic' https://*.youtube.com *.gstatic.com"),
+            &doc,
+        );
+        let yt_tok = yt_csp.as_deref();
+        assert!(csp_allows_script_with_nonce(
+            yt_tok,
+            "https://www.youtube.com/",
+            Some("https://www.youtube.com/s/desktop.js"),
+            None,
+            false,
+        ));
+        assert!(csp_allows_script_with_nonce(
+            yt_tok,
+            "https://www.youtube.com/",
+            Some("https://www.gstatic.com/cv/js/sender.js"),
+            None,
+            false,
+        ));
+        assert!(csp_allows_script_with_nonce(
+            yt_tok,
+            "https://www.youtube.com/",
+            None,
+            Some("AbCd123"),
+            false,
+        ));
+        assert!(!csp_allows_script_with_nonce(
+            yt_tok,
+            "https://www.youtube.com/",
+            None,
+            Some("WrongNonce"),
+            false,
+        ));
+
+        let imports = extract_css_import_urls(
+            "@import url(\"../fonts/inter.css\"); @import 'theme.css';",
+            "https://cdn.example.com/styles/app.css",
+        );
+        assert_eq!(
+            imports,
+            vec![
+                "https://cdn.example.com/fonts/inter.css".to_string(),
+                "https://cdn.example.com/styles/theme.css".to_string(),
+            ]
+        );
+        let rewritten = rewrite_css_relative_urls(
+            "background: url(../img/hero.png); mask: url('data:image/svg+xml;utf8,<svg/>');",
+            "https://cdn.example.com/styles/app.css",
+        );
+        assert!(rewritten.contains("url(\"https://cdn.example.com/img/hero.png\")"));
+        assert!(rewritten.contains("data:image/svg+xml"));
     }
 }

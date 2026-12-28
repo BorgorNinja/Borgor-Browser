@@ -6,12 +6,14 @@ use std::sync::Arc;
 use std::sync::{OnceLock, atomic::{AtomicBool, Ordering}};
 
 use borgor_dom::NodeId;
-use borgor_layout::{FindMatch, LayoutBox, LayoutBoxKind, LayoutDocument, LayoutRect};
+use borgor_layout::{
+    FindMatch, LayoutBox, LayoutBoxKind, LayoutDocument, LayoutRect, PositionedTextRun,
+};
 use borgor_style::RgbaColor;
 use glow::HasContext;
 use resvg::tiny_skia::{
-    self, Color as SkiaColor, FillRule, GradientStop as SkiaGradientStop, LinearGradient, Paint,
-    PathBuilder, Pixmap, Point as SkiaPoint, Rect, Shader, SpreadMode, Transform,
+    self, Color as SkiaColor, FillRule, GradientStop as SkiaGradientStop, LinearGradient, Mask,
+    Paint, PathBuilder, Pixmap, Point as SkiaPoint, Rect, Shader, SpreadMode, Transform,
 };
 use resvg::usvg;
 use skrifa::outline::DrawSettings;
@@ -188,149 +190,305 @@ pub fn render_to_rgba(
     let view_rect = LayoutRect::new(scroll_x, scroll_y, w as f32, h as f32);
     let viewport_box = LayoutRect::new(0.0, 0.0, w as f32, h as f32);
 
-    for bx in &layout.boxes {
-        let eff_scroll_x = if bx.is_fixed { 0.0 } else { scroll_x };
-        let eff_scroll_y = if bx.is_fixed { 0.0 } else { scroll_y };
-        let check_view = if bx.is_fixed { viewport_box } else { view_rect };
-        if !rects_intersect(bx.rect, check_view) {
-            continue;
-        }
-        let sx = bx.rect.x - eff_scroll_x;
-        let sy = bx.rect.y - eff_scroll_y;
-        let sw = bx.rect.width;
-        let sh = bx.rect.height;
-        if sw <= 0.0 || sh <= 0.0 {
-            continue;
-        }
-
-        // Background color
-        if !bx.background.is_transparent() {
-            let mut bg = bx.background;
-            bg.a = ((bg.a as f32) * bx.opacity).round() as u8;
-            fill_rounded_rect(&mut pixmap, sx, sy, sw, sh, bx.border_radii[0], bg);
-        }
-
-        // Linear gradient background
-        if let Some(grad) = &bx.background_gradient {
-            fill_linear_gradient_rect(&mut pixmap, sx, sy, sw, sh, bx.border_radii[0], grad, bx.opacity);
-        }
-
-        // Background image URL
-        if let Some(url) = &bx.background_image_url
-            && let Some(img) = images.get(url)
+    // Helper to build a tiny_skia clip mask only when an item extends beyond its clip_rect
+    let build_clip_mask = |clip: Option<LayoutRect>, item: LayoutRect, esx: f32, esy: f32| -> Option<Mask> {
+        let cr = clip?;
+        if item.x >= cr.x - 0.5
+            && item.y >= cr.y - 0.5
+            && item.x + item.width <= cr.x + cr.width + 0.5
+            && item.y + item.height <= cr.y + cr.height + 0.5
         {
-            blit_rgba_scaled(&mut pixmap, img, sx, sy, sw, sh);
+            return None;
         }
+        let cx = (cr.x - esx).max(0.0);
+        let cy = (cr.y - esy).max(0.0);
+        let cx1 = (cr.x - esx + cr.width).min(w as f32);
+        let cy1 = (cr.y - esy + cr.height).min(h as f32);
+        let cw = (cx1 - cx).max(0.0);
+        let ch = (cy1 - cy).max(0.0);
+        let mut mask = Mask::new(w, h)?;
+        if let Some(rect) = Rect::from_xywh(cx, cy, cw.max(0.1), ch.max(0.1)) {
+            let mut pb = PathBuilder::new();
+            pb.push_rect(rect);
+            if let Some(path) = pb.finish() {
+                mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
+            }
+        }
+        Some(mask)
+    };
 
-        // Kind-specific visuals
-        match &bx.kind {
-            LayoutBoxKind::HorizontalRule => {
-                fill_rounded_rect(
+    // Real glyph outline rasterization via skrifa + tiny_skia
+    struct SkiaGlyphPen<'a>(&'a mut PathBuilder, f32, f32);
+    impl skrifa::outline::OutlinePen for SkiaGlyphPen<'_> {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.0.move_to(self.1 + x, self.2 - y);
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.0.line_to(self.1 + x, self.2 - y);
+        }
+        fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+            self.0.quad_to(self.1 + cx0, self.2 - cy0, self.1 + x, self.2 - y);
+        }
+        fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+            self.0.cubic_to(
+                self.1 + cx0,
+                self.2 - cy0,
+                self.1 + cx1,
+                self.2 - cy1,
+                self.1 + x,
+                self.2 - y,
+            );
+        }
+        fn close(&mut self) {
+            self.0.close();
+        }
+    }
+
+    let mut bi = 0usize;
+    let mut ti = 0usize;
+    while bi < layout.boxes.len() || ti < layout.text_runs.len() {
+        let take_box = ti >= layout.text_runs.len()
+            || (bi < layout.boxes.len()
+                && (layout.boxes[bi].z_index, layout.boxes[bi].paint_order)
+                    <= (layout.text_runs[ti].z_index, layout.text_runs[ti].paint_order));
+
+        if take_box {
+            let bx = &layout.boxes[bi];
+            bi += 1;
+            if bx.opacity <= 0.001 {
+                continue;
+            }
+            let eff_scroll_x = if bx.is_fixed { 0.0 } else { scroll_x };
+            let eff_scroll_y = if bx.is_fixed { 0.0 } else { scroll_y };
+            let check_view = if bx.is_fixed { viewport_box } else { view_rect };
+            if !rects_intersect(bx.rect, check_view) {
+                continue;
+            }
+            if let Some(cr) = bx.clip_rect
+                && !rects_intersect(bx.rect, cr)
+            {
+                continue;
+            }
+            let sx = bx.rect.x - eff_scroll_x;
+            let sy = bx.rect.y - eff_scroll_y;
+            let sw = bx.rect.width;
+            let sh = bx.rect.height;
+            if sw <= 0.0 || sh <= 0.0 {
+                continue;
+            }
+            let mask_opt = build_clip_mask(bx.clip_rect, bx.rect, eff_scroll_x, eff_scroll_y);
+            let mask_ref = mask_opt.as_ref();
+
+            if !bx.background.is_transparent() {
+                let mut bg = bx.background;
+                bg.a = ((bg.a as f32) * bx.opacity).round() as u8;
+                fill_rounded_rect_masked(&mut pixmap, sx, sy, sw, sh, bx.border_radii[0], bg, mask_ref);
+            }
+            if let Some(grad) = &bx.background_gradient {
+                fill_linear_gradient_rect(&mut pixmap, sx, sy, sw, sh, bx.border_radii[0], grad, bx.opacity);
+            }
+            if let Some(url) = &bx.background_image_url
+                && let Some(img) = images.get(url)
+            {
+                blit_rgba_scaled_masked(&mut pixmap, img, sx, sy, sw, sh, mask_ref);
+            }
+
+            match &bx.kind {
+                LayoutBoxKind::HorizontalRule => {
+                    fill_rounded_rect_masked(
+                        &mut pixmap,
+                        sx,
+                        sy,
+                        sw,
+                        sh.max(1.0),
+                        0.0,
+                        RgbaColor::from_rgba(128, 138, 156, 180),
+                        mask_ref,
+                    );
+                }
+                LayoutBoxKind::Image { url, .. } => {
+                    if let Some(img) = images.get(url) {
+                        blit_rgba_scaled_masked(&mut pixmap, img, sx, sy, sw, sh, mask_ref);
+                    } else {
+                        fill_rounded_rect_masked(
+                            &mut pixmap,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            4.0,
+                            RgbaColor::from_rgba(60, 68, 84, 180),
+                            mask_ref,
+                        );
+                    }
+                }
+                LayoutBoxKind::Svg { source } => {
+                    if let Some(img) = svg_cache.get(source) {
+                        blit_rgba_scaled_masked(&mut pixmap, img, sx, sy, sw, sh, mask_ref);
+                    } else if let Some(img) = rasterize_svg_str(
+                        source,
+                        Some(sw.round().max(1.0) as u32),
+                        Some(sh.round().max(1.0) as u32),
+                    ) {
+                        blit_rgba_scaled_masked(&mut pixmap, &img, sx, sy, sw, sh, mask_ref);
+                    }
+                }
+                LayoutBoxKind::Canvas { node_id } => {
+                    if let Some(frame) = canvas_frames.get(node_id) {
+                        blit_rgba_scaled_masked(&mut pixmap, frame, sx, sy, sw, sh, mask_ref);
+                    } else {
+                        fill_rounded_rect_masked(
+                            &mut pixmap,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            2.0,
+                            RgbaColor::from_rgba(24, 28, 36, 220),
+                            mask_ref,
+                        );
+                    }
+                }
+                LayoutBoxKind::Video { media_node, .. } => {
+                    if let Some(frame) = video_frames.get(media_node) {
+                        blit_rgba_scaled_masked(&mut pixmap, frame, sx, sy, sw, sh, mask_ref);
+                    } else {
+                        fill_rounded_rect_masked(
+                            &mut pixmap,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            6.0,
+                            RgbaColor::from_rgba(18, 22, 30, 255),
+                            mask_ref,
+                        );
+                    }
+                }
+                LayoutBoxKind::FormControl {
+                    tag,
+                    input_type,
+                    checked,
+                    focused,
+                    ..
+                } => {
+                    if tag == "input"
+                        && (input_type == "checkbox" || input_type == "radio")
+                        && *checked
+                    {
+                        fill_rounded_rect_masked(
+                            &mut pixmap,
+                            sx + 3.0,
+                            sy + 3.0,
+                            (sw - 6.0).max(4.0),
+                            (sh - 6.0).max(4.0),
+                            if input_type == "radio" { sw * 0.5 } else { 2.0 },
+                            RgbaColor::from_rgba(90, 165, 255, 255),
+                            mask_ref,
+                        );
+                    }
+                    if *focused {
+                        stroke_rect(
+                            &mut pixmap,
+                            sx - 1.0,
+                            sy - 1.0,
+                            sw + 2.0,
+                            sh + 2.0,
+                            2.0,
+                            RgbaColor::from_rgba(96, 165, 250, 255),
+                        );
+                    }
+                }
+                _ => {}
+            }
+
+            let max_bw = bx.border.iter().copied().fold(0.0f32, f32::max);
+            if max_bw > 0.0 {
+                let mut bc = bx.border_colors[0];
+                bc.a = ((bc.a as f32) * bx.opacity).round() as u8;
+                if !bc.is_transparent() {
+                    stroke_rect(&mut pixmap, sx, sy, sw, sh, max_bw, bc);
+                }
+            }
+        } else {
+            let run = &layout.text_runs[ti];
+            ti += 1;
+            let esx = if run.is_fixed { 0.0 } else { scroll_x };
+            let esy = if run.is_fixed { 0.0 } else { scroll_y };
+            let check_view = if run.is_fixed { viewport_box } else { view_rect };
+            if !rects_intersect(run.bounds, check_view) {
+                continue;
+            }
+            if let Some(cr) = run.clip_rect
+                && !rects_intersect(run.bounds, cr)
+            {
+                continue;
+            }
+            let mask_opt = build_clip_mask(run.clip_rect, run.bounds, esx, esy);
+            let mask_ref = mask_opt.as_ref();
+
+            let mut fg = run.color;
+            if fg.is_transparent() {
+                fg = RgbaColor::WHITE;
+            }
+
+            let mut drew_outlines = false;
+            if let Some(asset) = layout.fonts.get(run.font_asset_idx)
+                && let Ok(font_ref) = SkrifaFontRef::from_index(&asset.bytes, asset.index)
+            {
+                let outlines = font_ref.outline_glyphs();
+                let size = skrifa::instance::Size::new(run.font_size);
+                let loc = skrifa::instance::LocationRef::default();
+                let mut pb = PathBuilder::new();
+                for g in &run.glyphs {
+                    if let Some(og) = outlines.get(GlyphId::from(g.glyph_id)) {
+                        let gx = g.x - esx;
+                        let gy = run.baseline_y - esy;
+                        let mut pen = SkiaGlyphPen(&mut pb, gx, gy);
+                        let _ = og.draw(DrawSettings::unhinted(size, loc), &mut pen);
+                    }
+                }
+                if let Some(path) = pb.finish() {
+                    let mut paint = Paint::default();
+                    paint.set_color(to_skia_color(fg));
+                    paint.anti_alias = true;
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask_ref);
+                }
+                drew_outlines = true;
+            }
+            if !drew_outlines {
+                for g in &run.glyphs {
+                    let gx = g.x - esx;
+                    let gy = run.baseline_y - esy - run.font_size * 0.72;
+                    let gw = (g.advance * 0.72).max(2.0);
+                    let gh = (run.font_size * 0.72).max(3.0);
+                    fill_rounded_rect_masked(&mut pixmap, gx, gy, gw, gh, 0.0, fg, mask_ref);
+                }
+            }
+
+            if run.underline {
+                fill_rounded_rect_masked(
                     &mut pixmap,
-                    sx,
-                    sy,
-                    sw,
-                    sh.max(1.0),
+                    run.bounds.x - esx,
+                    run.baseline_y - esy + 2.0,
+                    run.bounds.width,
+                    1.2,
                     0.0,
-                    RgbaColor::from_rgba(128, 138, 156, 180),
+                    fg,
+                    mask_ref,
                 );
             }
-            LayoutBoxKind::Image { url, .. } => {
-                if let Some(img) = images.get(url) {
-                    blit_rgba_scaled(&mut pixmap, img, sx, sy, sw, sh);
-                } else {
-                    fill_rounded_rect(
-                        &mut pixmap,
-                        sx,
-                        sy,
-                        sw,
-                        sh,
-                        4.0,
-                        RgbaColor::from_rgba(60, 68, 84, 180),
-                    );
-                }
-            }
-            LayoutBoxKind::Svg { source } => {
-                if let Some(img) = svg_cache.get(source) {
-                    blit_rgba_scaled(&mut pixmap, img, sx, sy, sw, sh);
-                } else if let Some(img) = rasterize_svg_str(
-                    source,
-                    Some(sw.round().max(1.0) as u32),
-                    Some(sh.round().max(1.0) as u32),
-                ) {
-                    blit_rgba_scaled(&mut pixmap, &img, sx, sy, sw, sh);
-                }
-            }
-            LayoutBoxKind::Canvas { node_id } => {
-                if let Some(frame) = canvas_frames.get(node_id) {
-                    blit_rgba_scaled(&mut pixmap, frame, sx, sy, sw, sh);
-                } else {
-                    fill_rounded_rect(
-                        &mut pixmap,
-                        sx,
-                        sy,
-                        sw,
-                        sh,
-                        2.0,
-                        RgbaColor::from_rgba(24, 28, 36, 220),
-                    );
-                }
-            }
-            LayoutBoxKind::Video { media_node, .. } => {
-                if let Some(frame) = video_frames.get(media_node) {
-                    blit_rgba_scaled(&mut pixmap, frame, sx, sy, sw, sh);
-                } else {
-                    fill_rounded_rect(
-                        &mut pixmap,
-                        sx,
-                        sy,
-                        sw,
-                        sh,
-                        6.0,
-                        RgbaColor::from_rgba(18, 22, 30, 255),
-                    );
-                }
-            }
-            LayoutBoxKind::FormControl {
-                tag,
-                input_type,
-                checked,
-                focused,
-                ..
-            } => {
-                if tag == "input" && (input_type == "checkbox" || input_type == "radio") && *checked
-                {
-                    fill_rounded_rect(
-                        &mut pixmap,
-                        sx + 3.0,
-                        sy + 3.0,
-                        (sw - 6.0).max(4.0),
-                        (sh - 6.0).max(4.0),
-                        if input_type == "radio" { sw * 0.5 } else { 2.0 },
-                        RgbaColor::from_rgba(90, 165, 255, 255),
-                    );
-                }
-                if *focused {
-                    stroke_rect(
-                        &mut pixmap,
-                        sx - 1.0,
-                        sy - 1.0,
-                        sw + 2.0,
-                        sh + 2.0,
-                        2.0,
-                        RgbaColor::from_rgba(96, 165, 250, 255),
-                    );
-                }
-            }
-            _ => {}
-        }
-
-        // Borders
-        let max_bw = bx.border.iter().copied().fold(0.0f32, f32::max);
-        if max_bw > 0.0 {
-            let bc = bx.border_colors[0];
-            if !bc.is_transparent() {
-                stroke_rect(&mut pixmap, sx, sy, sw, sh, max_bw, bc);
+            if run.strikethrough {
+                fill_rounded_rect_masked(
+                    &mut pixmap,
+                    run.bounds.x - esx,
+                    run.baseline_y - esy - run.font_size * 0.32,
+                    run.bounds.width,
+                    1.2,
+                    0.0,
+                    fg,
+                    mask_ref,
+                );
             }
         }
     }
@@ -370,103 +528,6 @@ pub fn render_to_rgba(
             2.0,
             color,
         );
-    }
-
-    // Real glyph outline rasterization via skrifa + tiny_skia
-    struct SkiaGlyphPen<'a>(&'a mut PathBuilder, f32, f32);
-    impl skrifa::outline::OutlinePen for SkiaGlyphPen<'_> {
-        fn move_to(&mut self, x: f32, y: f32) {
-            self.0.move_to(self.1 + x, self.2 - y);
-        }
-        fn line_to(&mut self, x: f32, y: f32) {
-            self.0.line_to(self.1 + x, self.2 - y);
-        }
-        fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-            self.0.quad_to(self.1 + cx0, self.2 - cy0, self.1 + x, self.2 - y);
-        }
-        fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-            self.0.cubic_to(
-                self.1 + cx0,
-                self.2 - cy0,
-                self.1 + cx1,
-                self.2 - cy1,
-                self.1 + x,
-                self.2 - y,
-            );
-        }
-        fn close(&mut self) {
-            self.0.close();
-        }
-    }
-
-    for run in &layout.text_runs {
-        let esx = if run.is_fixed { 0.0 } else { scroll_x };
-        let esy = if run.is_fixed { 0.0 } else { scroll_y };
-        let check_view = if run.is_fixed { viewport_box } else { view_rect };
-        if !rects_intersect(run.bounds, check_view) {
-            continue;
-        }
-        let mut fg = run.color;
-        if fg.is_transparent() {
-            fg = RgbaColor::WHITE;
-        }
-
-        let mut drew_outlines = false;
-        if let Some(asset) = layout.fonts.get(run.font_asset_idx)
-            && let Ok(font_ref) = SkrifaFontRef::from_index(&asset.bytes, asset.index)
-        {
-            let outlines = font_ref.outline_glyphs();
-            let size = skrifa::instance::Size::new(run.font_size);
-            let loc = skrifa::instance::LocationRef::default();
-            let mut pb = PathBuilder::new();
-            for g in &run.glyphs {
-                if let Some(og) = outlines.get(GlyphId::from(g.glyph_id)) {
-                    let gx = g.x - esx;
-                    let gy = run.baseline_y - esy;
-                    let mut pen = SkiaGlyphPen(&mut pb, gx, gy);
-                    let _ = og.draw(DrawSettings::unhinted(size, loc), &mut pen);
-                }
-            }
-            if let Some(path) = pb.finish() {
-                let mut paint = Paint::default();
-                paint.set_color(to_skia_color(fg));
-                paint.anti_alias = true;
-                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-            }
-            drew_outlines = true;
-        }
-        if !drew_outlines {
-            for g in &run.glyphs {
-                let gx = g.x - esx;
-                let gy = run.baseline_y - esy - run.font_size * 0.72;
-                let gw = (g.advance * 0.72).max(2.0);
-                let gh = (run.font_size * 0.72).max(3.0);
-                fill_rounded_rect(&mut pixmap, gx, gy, gw, gh, 0.0, fg);
-            }
-        }
-
-        if run.underline {
-            fill_rounded_rect(
-                &mut pixmap,
-                run.bounds.x - esx,
-                run.baseline_y - esy + 2.0,
-                run.bounds.width,
-                1.2,
-                0.0,
-                fg,
-            );
-        }
-        if run.strikethrough {
-            fill_rounded_rect(
-                &mut pixmap,
-                run.bounds.x - esx,
-                run.baseline_y - esy - run.font_size * 0.32,
-                run.bounds.width,
-                1.2,
-                0.0,
-                fg,
-            );
-        }
     }
 
     pixmap.take()
@@ -727,22 +788,61 @@ impl WebRenderViewport {
         let view_rect = LayoutRect::new(scroll_x, scroll_y, self.width as f32, self.height as f32);
         let viewport_box = LayoutRect::new(0.0, 0.0, self.width as f32, self.height as f32);
 
-        for bx in &layout.boxes {
-            let esx = if bx.is_fixed { 0.0 } else { scroll_x };
-            let esy = if bx.is_fixed { 0.0 } else { scroll_y };
-            let check_view = if bx.is_fixed { viewport_box } else { view_rect };
-            if !rects_intersect(bx.rect, check_view) {
-                continue;
+        let mut bi = 0usize;
+        let mut ti = 0usize;
+        while bi < layout.boxes.len() || ti < layout.text_runs.len() {
+            let take_box = ti >= layout.text_runs.len()
+                || (bi < layout.boxes.len()
+                    && (layout.boxes[bi].z_index, layout.boxes[bi].paint_order)
+                        <= (layout.text_runs[ti].z_index, layout.text_runs[ti].paint_order));
+
+            if take_box {
+                let bx = &layout.boxes[bi];
+                bi += 1;
+                if bx.opacity <= 0.001 {
+                    continue;
+                }
+                let esx = if bx.is_fixed { 0.0 } else { scroll_x };
+                let esy = if bx.is_fixed { 0.0 } else { scroll_y };
+                let check_view = if bx.is_fixed { viewport_box } else { view_rect };
+                if !rects_intersect(bx.rect, check_view) {
+                    continue;
+                }
+                push_layout_box_items(
+                    &mut builder,
+                    &root_space,
+                    bx,
+                    esx,
+                    esy,
+                    &self.image_keys,
+                    &self.video_keys,
+                );
+            } else {
+                let run = &layout.text_runs[ti];
+                ti += 1;
+                let esx = if run.is_fixed { 0.0 } else { scroll_x };
+                let esy = if run.is_fixed { 0.0 } else { scroll_y };
+                let check_view = if run.is_fixed { viewport_box } else { view_rect };
+                if !rects_intersect(run.bounds, check_view) || run.glyphs.is_empty() {
+                    continue;
+                }
+                if let Some(cr) = run.clip_rect
+                    && !rects_intersect(run.bounds, cr)
+                {
+                    continue;
+                }
+                let Some(&fkey) = asset_instance_keys.get(run.font_asset_idx) else {
+                    continue;
+                };
+                let size_key = (run.font_size * 100.0).round() as u32;
+                let inst_key = *self.font_instance_keys.entry((fkey, size_key)).or_insert_with(|| {
+                    let ik = self.api.generate_font_instance_key();
+                    txn.add_font_instance(ik, fkey, run.font_size, None, None, Vec::new());
+                    ik
+                });
+
+                push_text_run_items(&mut builder, &root_space, run, esx, esy, inst_key);
             }
-            push_layout_box_items(
-                &mut builder,
-                &root_space,
-                bx,
-                esx,
-                esy,
-                &self.image_keys,
-                &self.video_keys,
-            );
         }
 
         // Text selection highlight overlays
@@ -761,79 +861,6 @@ impl WebRenderViewport {
                 flags: PrimitiveFlags::IS_BACKFACE_VISIBLE,
             };
             builder.push_rect(&scommon, srect, ColorF::new(0.23, 0.51, 0.96, 0.42));
-        }
-
-        // Render shaped glyph runs via WebRender GPU glyph atlas
-        for run in &layout.text_runs {
-            let esx = if run.is_fixed { 0.0 } else { scroll_x };
-            let esy = if run.is_fixed { 0.0 } else { scroll_y };
-            let check_view = if run.is_fixed { viewport_box } else { view_rect };
-            if !rects_intersect(run.bounds, check_view) || run.glyphs.is_empty() {
-                continue;
-            }
-            let Some(&fkey) = asset_instance_keys.get(run.font_asset_idx) else {
-                continue;
-            };
-            let size_key = (run.font_size * 100.0).round() as u32;
-            let inst_key = *self.font_instance_keys.entry((fkey, size_key)).or_insert_with(|| {
-                let ik = self.api.generate_font_instance_key();
-                txn.add_font_instance(ik, fkey, run.font_size, None, None, Vec::new());
-                ik
-            });
-
-            let wr_bounds = WrRect::from_origin_and_size(
-                WrPoint::new(run.bounds.x - esx, run.bounds.y - esy),
-                WrSize::new(run.bounds.width.max(1.0), run.bounds.height.max(1.0)),
-            );
-            let common = CommonItemProperties {
-                clip_rect: wr_bounds,
-                clip_chain_id: root_space.clip_chain_id,
-                spatial_id: root_space.spatial_id,
-                flags: PrimitiveFlags::IS_BACKFACE_VISIBLE,
-            };
-
-            let glyphs: Vec<GlyphInstance> = run
-                .glyphs
-                .iter()
-                .map(|g| GlyphInstance {
-                    index: g.glyph_id,
-                    point: WrPoint::new(g.x - esx, g.y - esy),
-                })
-                .collect();
-
-            let color = if run.color.is_transparent() {
-                ColorF::WHITE
-            } else {
-                to_wr_color(run.color)
-            };
-
-            builder.push_text(&common, wr_bounds, &glyphs, inst_key, color, None);
-
-            if run.underline {
-                let urect = WrRect::from_origin_and_size(
-                    WrPoint::new(run.bounds.x - esx, run.baseline_y - esy + 2.0),
-                    WrSize::new(run.bounds.width, 1.25),
-                );
-                let ucommon = CommonItemProperties {
-                    clip_rect: urect,
-                    ..common
-                };
-                builder.push_rect(&ucommon, urect, color);
-            }
-            if run.strikethrough {
-                let srect = WrRect::from_origin_and_size(
-                    WrPoint::new(
-                        run.bounds.x - esx,
-                        run.baseline_y - esy - run.font_size * 0.32,
-                    ),
-                    WrSize::new(run.bounds.width, 1.25),
-                );
-                let scommon = CommonItemProperties {
-                    clip_rect: srect,
-                    ..common
-                };
-                builder.push_rect(&scommon, srect, color);
-            }
         }
 
         // Find-in-Page highlight overlay
@@ -905,6 +932,79 @@ impl WebRenderViewport {
     }
 }
 
+fn push_text_run_items(
+    builder: &mut DisplayListBuilder,
+    root_space: &SpaceAndClipInfo,
+    run: &PositionedTextRun,
+    esx: f32,
+    esy: f32,
+    inst_key: FontInstanceKey,
+) {
+    let wr_bounds = WrRect::from_origin_and_size(
+        WrPoint::new(run.bounds.x - esx, run.bounds.y - esy),
+        WrSize::new(run.bounds.width.max(1.0), run.bounds.height.max(1.0)),
+    );
+    let clip_chain_id = if let Some(cr) = run.clip_rect {
+        let clip_wr = WrRect::from_origin_and_size(
+            WrPoint::new(cr.x - esx, cr.y - esy),
+            WrSize::new(cr.width.max(0.0), cr.height.max(0.0)),
+        );
+        let cid = builder.define_clip_rect(root_space.spatial_id, clip_wr);
+        builder.define_clip_chain(None, [cid])
+    } else {
+        root_space.clip_chain_id
+    };
+    let common = CommonItemProperties {
+        clip_rect: wr_bounds,
+        clip_chain_id,
+        spatial_id: root_space.spatial_id,
+        flags: PrimitiveFlags::IS_BACKFACE_VISIBLE,
+    };
+
+    let glyphs: Vec<GlyphInstance> = run
+        .glyphs
+        .iter()
+        .map(|g| GlyphInstance {
+            index: g.glyph_id,
+            point: WrPoint::new(g.x - esx, g.y - esy),
+        })
+        .collect();
+
+    let color = if run.color.is_transparent() {
+        ColorF::WHITE
+    } else {
+        to_wr_color(run.color)
+    };
+
+    builder.push_text(&common, wr_bounds, &glyphs, inst_key, color, None);
+
+    if run.underline {
+        let urect = WrRect::from_origin_and_size(
+            WrPoint::new(run.bounds.x - esx, run.baseline_y - esy + 2.0),
+            WrSize::new(run.bounds.width, 1.25),
+        );
+        let ucommon = CommonItemProperties {
+            clip_rect: urect,
+            ..common
+        };
+        builder.push_rect(&ucommon, urect, color);
+    }
+    if run.strikethrough {
+        let srect = WrRect::from_origin_and_size(
+            WrPoint::new(
+                run.bounds.x - esx,
+                run.baseline_y - esy - run.font_size * 0.32,
+            ),
+            WrSize::new(run.bounds.width, 1.25),
+        );
+        let scommon = CommonItemProperties {
+            clip_rect: srect,
+            ..common
+        };
+        builder.push_rect(&scommon, srect, color);
+    }
+}
+
 fn push_layout_box_items(
     builder: &mut DisplayListBuilder,
     root_space: &SpaceAndClipInfo,
@@ -914,6 +1014,14 @@ fn push_layout_box_items(
     image_keys: &HashMap<String, ImageKey>,
     video_keys: &HashMap<NodeId, (ImageKey, u32, u32)>,
 ) {
+    if bx.opacity <= 0.001 {
+        return;
+    }
+    if let Some(cr) = bx.clip_rect
+        && !rects_intersect(bx.rect, cr)
+    {
+        return;
+    }
     let sx = bx.rect.x - scroll_x;
     let sy = bx.rect.y - scroll_y;
     let sw = bx.rect.width;
@@ -930,17 +1038,26 @@ fn push_layout_box_items(
         bottom_left: WrSize::new(bx.border_radii[3], bx.border_radii[3]),
     };
 
-    let clip_chain_id = if bx.border_radii.iter().any(|r| *r > 0.5) {
-        let cid = builder.define_clip_rounded_rect(
+    let mut clips = Vec::new();
+    if let Some(cr) = bx.clip_rect {
+        let clip_wr = WrRect::from_origin_and_size(
+            WrPoint::new(cr.x - scroll_x, cr.y - scroll_y),
+            WrSize::new(cr.width.max(0.0), cr.height.max(0.0)),
+        );
+        clips.push(builder.define_clip_rect(root_space.spatial_id, clip_wr));
+    }
+    if bx.border_radii.iter().any(|r| *r > 0.5) {
+        clips.push(builder.define_clip_rounded_rect(
             root_space.spatial_id,
             ComplexClipRegion::new(bounds, radius, ClipMode::Clip),
-        );
-        builder.define_clip_chain(None, [cid])
+        ));
     } else if bx.overflow_hidden {
-        let cid = builder.define_clip_rect(root_space.spatial_id, bounds);
-        builder.define_clip_chain(None, [cid])
-    } else {
+        clips.push(builder.define_clip_rect(root_space.spatial_id, bounds));
+    }
+    let clip_chain_id = if clips.is_empty() {
         root_space.clip_chain_id
+    } else {
+        builder.define_clip_chain(None, clips)
     };
 
     let common = CommonItemProperties {
@@ -972,11 +1089,13 @@ fn push_layout_box_items(
             spatial_id: root_space.spatial_id,
             flags: PrimitiveFlags::IS_BACKFACE_VISIBLE,
         };
+        let mut sc = to_wr_color(shd.color);
+        sc.a *= bx.opacity;
         builder.push_box_shadow(
             &scommon,
             bounds,
             WrVec2::new(shd.offset_x, shd.offset_y),
-            to_wr_color(shd.color),
+            sc,
             shd.blur_radius,
             shd.spread_radius,
             radius,
@@ -985,13 +1104,7 @@ fn push_layout_box_items(
         );
     }
 
-    let push_opacity_ctx = bx.opacity < 0.999;
-    if push_opacity_ctx {
-        builder.push_simple_stacking_context(
-            root_space.spatial_id,
-            PrimitiveFlags::IS_BACKFACE_VISIBLE,
-        );
-    }
+    let img_tint = ColorF::new(1.0, 1.0, 1.0, bx.opacity);
 
     if !bx.background.is_transparent() {
         let mut bg = to_wr_color(bx.background);
@@ -1037,13 +1150,13 @@ fn push_layout_box_items(
             ImageRendering::Auto,
             AlphaType::Alpha,
             key,
-            ColorF::WHITE,
+            img_tint,
         );
     }
 
     match &bx.kind {
         LayoutBoxKind::HorizontalRule => {
-            builder.push_rect(&common, bounds, ColorF::new(0.5, 0.54, 0.62, 0.7));
+            builder.push_rect(&common, bounds, ColorF::new(0.5, 0.54, 0.62, 0.7 * bx.opacity));
         }
         LayoutBoxKind::Image { url, .. } => {
             if let Some(&key) = image_keys.get(url) {
@@ -1053,10 +1166,10 @@ fn push_layout_box_items(
                     ImageRendering::Auto,
                     AlphaType::Alpha,
                     key,
-                    ColorF::WHITE,
+                    img_tint,
                 );
             } else {
-                builder.push_rect(&common, bounds, ColorF::new(0.22, 0.25, 0.31, 0.7));
+                builder.push_rect(&common, bounds, ColorF::new(0.22, 0.25, 0.31, 0.7 * bx.opacity));
             }
         }
         LayoutBoxKind::Svg { source } => {
@@ -1068,7 +1181,7 @@ fn push_layout_box_items(
                     ImageRendering::Auto,
                     AlphaType::Alpha,
                     key,
-                    ColorF::WHITE,
+                    img_tint,
                 );
             }
         }
@@ -1080,10 +1193,10 @@ fn push_layout_box_items(
                     ImageRendering::Auto,
                     AlphaType::Alpha,
                     key,
-                    ColorF::WHITE,
+                    img_tint,
                 );
             } else {
-                builder.push_rect(&common, bounds, ColorF::new(0.07, 0.08, 0.11, 1.0));
+                builder.push_rect(&common, bounds, ColorF::new(0.07, 0.08, 0.11, bx.opacity));
             }
         }
         LayoutBoxKind::FormControl {
@@ -1098,11 +1211,11 @@ fn push_layout_box_items(
                     WrPoint::new(sx + 3.0, sy + 3.0),
                     WrSize::new((sw - 6.0).max(4.0), (sh - 6.0).max(4.0)),
                 );
-                builder.push_rect(&common, inner, ColorF::new(0.35, 0.65, 1.0, 1.0));
+                builder.push_rect(&common, inner, ColorF::new(0.35, 0.65, 1.0, bx.opacity));
             }
             if *focused {
                 let fside = BorderSide {
-                    color: ColorF::new(0.38, 0.65, 0.98, 1.0),
+                    color: ColorF::new(0.38, 0.65, 0.98, bx.opacity),
                     style: BorderStyle::Solid,
                 };
                 builder.push_border(
@@ -1124,13 +1237,17 @@ fn push_layout_box_items(
     }
 
     if bx.border.iter().any(|&w| w > 0.0) {
-        let make_side = |w: f32, c: RgbaColor| BorderSide {
-            color: to_wr_color(c),
-            style: if w > 0.0 && !c.is_transparent() {
-                BorderStyle::Solid
-            } else {
-                BorderStyle::None
-            },
+        let make_side = |w: f32, c: RgbaColor| {
+            let mut wc = to_wr_color(c);
+            wc.a *= bx.opacity;
+            BorderSide {
+                color: wc,
+                style: if w > 0.0 && !c.is_transparent() {
+                    BorderStyle::Solid
+                } else {
+                    BorderStyle::None
+                },
+            }
         };
         builder.push_border(
             &common,
@@ -1145,10 +1262,6 @@ fn push_layout_box_items(
                 do_aa: true,
             }),
         );
-    }
-
-    if push_opacity_ctx {
-        builder.pop_stacking_context();
     }
 }
 
@@ -1236,6 +1349,20 @@ fn fill_rounded_rect(
     radius: f32,
     color: RgbaColor,
 ) {
+    fill_rounded_rect_masked(pixmap, x, y, w, h, radius, color, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rounded_rect_masked(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: RgbaColor,
+    mask: Option<&Mask>,
+) {
     if w <= 0.0 || h <= 0.0 || color.a == 0 {
         return;
     }
@@ -1246,7 +1373,7 @@ fn fill_rounded_rect(
     let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
     if r <= 0.5 {
         if let Some(rect) = Rect::from_xywh(x, y, w, h) {
-            pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+            pixmap.fill_rect(rect, &paint, Transform::identity(), mask);
         }
         return;
     }
@@ -1262,7 +1389,7 @@ fn fill_rounded_rect(
     pb.quad_to(x, y, x + r, y);
     pb.close();
     if let Some(path) = pb.finish() {
-        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
     }
 }
 
@@ -1285,13 +1412,14 @@ fn stroke_rect(
     fill_rounded_rect(pixmap, x + w - t, y, t, h, 0.0, color);
 }
 
-fn blit_rgba_scaled(
+fn blit_rgba_scaled_masked(
     dst: &mut Pixmap,
     src: &DecodedImage,
     dx: f32,
     dy: f32,
     dw: f32,
     dh: f32,
+    mask: Option<&Mask>,
 ) {
     if src.width == 0 || src.height == 0 || dw <= 0.0 || dh <= 0.0 {
         return;
@@ -1315,7 +1443,7 @@ fn blit_rgba_scaled(
     };
     let transform = Transform::from_translate(dx, dy)
         .pre_scale(dw / src.width as f32, dh / src.height as f32);
-    dst.draw_pixmap(0, 0, src_pix.as_ref(), &paint, transform, None);
+    dst.draw_pixmap(0, 0, src_pix.as_ref(), &paint, transform, mask);
 }
 
 fn gradient_endpoints(angle_deg: f32, w: f32, h: f32) -> ((f32, f32), (f32, f32)) {

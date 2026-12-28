@@ -47,7 +47,7 @@ use style::traversal_flags::TraversalFlags;
 use style::values::computed::font::GenericFontFamily;
 use style::values::computed::{CSSPixelLength, Length};
 use style::values::specified::TextDecorationLine;
-use style::values::specified::box_::DisplayOutside;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::values::specified::font::{
     FONT_MEDIUM_CAP_PX, FONT_MEDIUM_CH_PX, FONT_MEDIUM_EX_PX, FONT_MEDIUM_IC_PX, FONT_MEDIUM_PX,
     QueryFontMetricsFlags,
@@ -69,8 +69,11 @@ figure, form, h1, h2, h3, h4, h5, h6, hgroup, hr, legend, menu, ol, p,
 pre, search, summary, ul {
     display: block;
 }
-head, meta, link, title, style, script, noscript, template, source, track, param, [hidden] {
+head, meta, link, title, style, script, noscript, source, track, param {
     display: none;
+}
+template, [hidden] {
+    display: none !important;
 }
 html {
     font-size: 16px;
@@ -123,10 +126,12 @@ hr {
     margin-bottom: 0.5em;
 }
 table { display: table; border-collapse: collapse; }
-thead, tbody, tfoot { display: block; }
-tr { display: flex; flex-direction: row; }
-td, th { display: block; padding: 4px 8px; }
-th { font-weight: 700; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 2px 4px; vertical-align: middle; }
+th { font-weight: 700; text-align: center; }
 img, svg, video, canvas, iframe {
     display: inline-block;
 }
@@ -324,7 +329,46 @@ impl ResolvedNodeStyle {
     }
 
     pub fn is_inline_block(&self) -> bool {
-        self.computed.clone_display() == Display::InlineBlock
+        let d = self.computed.clone_display();
+        d == Display::InlineBlock
+            || (d.outside() == DisplayOutside::Inline
+                && matches!(
+                    d.inside(),
+                    DisplayInside::FlowRoot
+                        | DisplayInside::Flex
+                        | DisplayInside::Grid
+                        | DisplayInside::GridLanes
+                        | DisplayInside::Table
+                ))
+    }
+
+    pub fn is_table(&self) -> bool {
+        self.computed.clone_display().inside() == DisplayInside::Table
+    }
+
+    pub fn is_table_row_group(&self) -> bool {
+        matches!(
+            self.computed.clone_display().inside(),
+            DisplayInside::TableRowGroup
+                | DisplayInside::TableHeaderGroup
+                | DisplayInside::TableFooterGroup
+        )
+    }
+
+    pub fn is_table_row(&self) -> bool {
+        self.computed.clone_display().inside() == DisplayInside::TableRow
+    }
+
+    pub fn is_table_cell(&self) -> bool {
+        self.computed.clone_display().inside() == DisplayInside::TableCell
+    }
+
+    pub fn float_side(&self) -> taffy::Float {
+        self.taffy.float
+    }
+
+    pub fn clear_side(&self) -> taffy::Clear {
+        self.taffy.clear
     }
 
     pub fn is_list_item(&self) -> bool {
@@ -347,8 +391,12 @@ impl ResolvedNodeStyle {
         RgbaColor::from_stylo_srgb(&abs)
     }
 
+    pub fn font_size_raw_px(&self) -> f32 {
+        self.computed.get_font().font_size.computed_size().px()
+    }
+
     pub fn font_size_px(&self) -> f32 {
-        self.computed.get_font().font_size.computed_size().px().max(1.0)
+        self.font_size_raw_px().max(1.0)
     }
 
     pub fn font_weight(&self) -> f32 {
@@ -484,11 +532,40 @@ impl ResolvedNodeStyle {
     pub fn overflow_hidden(&self) -> bool {
         matches!(
             self.computed.clone_overflow_x(),
-            Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
+            Overflow::Hidden | Overflow::Clip
         ) || matches!(
             self.computed.clone_overflow_y(),
-            Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
+            Overflow::Hidden | Overflow::Clip
         )
+    }
+
+    pub fn is_visually_clipped(&self) -> bool {
+        let clip_css = self.computed.get_effects().clip.to_css_string();
+        if clip_css.starts_with("rect(") {
+            let nums: Vec<f32> = clip_css
+                .trim_start_matches("rect(")
+                .trim_end_matches(')')
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter_map(|t| t.trim().trim_end_matches("px").parse::<f32>().ok())
+                .collect();
+            if nums.len() == 4
+                && ((nums[1] - nums[3]).abs() <= 1.5 || (nums[2] - nums[0]).abs() <= 1.5)
+            {
+                return true;
+            }
+        }
+        let cp_css = self.computed.get_svg().clip_path.to_css_string();
+        if cp_css.contains("inset(50%") || cp_css.contains("rect(0") {
+            return true;
+        }
+        let ti = self
+            .computed
+            .get_inherited_text()
+            .text_indent
+            .length
+            .to_pixel_length(Au::from_f32_px(0.0))
+            .px();
+        ti <= -500.0
     }
 
     pub fn z_index(&self) -> i32 {
@@ -895,6 +972,17 @@ impl StyledDocument {
             let id_atom = el_opt
                 .and_then(|el| el.id_attr.as_deref())
                 .map(Atom::from);
+            let pres_css = el_opt.map(synthesize_legacy_attr_css).unwrap_or_default();
+            let pres_hint = (!pres_css.is_empty()).then(|| {
+                let block = parse_style_attribute(
+                    &pres_css,
+                    &url_data,
+                    None,
+                    QuirksMode::NoQuirks,
+                    CssRuleType::Style,
+                );
+                Arc::new(shared_lock.wrap(block))
+            });
             let state = compute_element_state(doc, nid, config);
             node_slots.push(StyleNodeSlot {
                 id: nid,
@@ -902,6 +990,7 @@ impl StyledDocument {
                 data: ElementDataWrapper::default(),
                 has_data: Cell::new(false),
                 inline_style,
+                pres_hint,
                 state,
                 selector_flags: Cell::new(ElementSelectorFlags::empty()),
                 local_name,
@@ -1114,12 +1203,85 @@ impl RegisteredSpeculativePainters for DummySpeculativePainters {
     }
 }
 
+fn synthesize_legacy_attr_css(el: &DomElementData) -> String {
+    let mut out = String::new();
+    let tag = el.tag_name.as_str();
+    if let Some(bg) = el.get_attr("bgcolor").map(str::trim).filter(|s| !s.is_empty())
+        && matches!(tag, "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th")
+    {
+        out.push_str("background-color:");
+        out.push_str(bg);
+        out.push(';');
+    }
+    if tag == "font"
+        && let Some(col) = el.get_attr("color").map(str::trim).filter(|s| !s.is_empty())
+    {
+        out.push_str("color:");
+        out.push_str(col);
+        out.push(';');
+    }
+    if let Some(align) = el.get_attr("align").map(str::trim).filter(|s| !s.is_empty()) {
+        match align.to_ascii_lowercase().as_str() {
+            "left" | "right" | "center" | "justify" => {
+                out.push_str("text-align:");
+                out.push_str(&align.to_ascii_lowercase());
+                out.push(';');
+            }
+            _ => {}
+        }
+    }
+    if let Some(valign) = el.get_attr("valign").map(str::trim).filter(|s| !s.is_empty())
+        && matches!(tag, "td" | "th" | "tr" | "thead" | "tbody" | "tfoot")
+    {
+        match valign.to_ascii_lowercase().as_str() {
+            "top" | "middle" | "bottom" | "baseline" => {
+                out.push_str("vertical-align:");
+                out.push_str(&valign.to_ascii_lowercase());
+                out.push(';');
+            }
+            _ => {}
+        }
+    }
+    if matches!(tag, "table" | "td" | "th" | "img" | "hr") {
+        if let Some(w) = el.get_attr("width").map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str("width:");
+            if w.chars().all(|c| c.is_ascii_digit()) {
+                out.push_str(w);
+                out.push_str("px");
+            } else {
+                out.push_str(w);
+            }
+            out.push(';');
+        }
+        if let Some(h) = el.get_attr("height").map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str("height:");
+            if h.chars().all(|c| c.is_ascii_digit()) {
+                out.push_str(h);
+                out.push_str("px");
+            } else {
+                out.push_str(h);
+            }
+            out.push(';');
+        }
+    }
+    if tag == "table"
+        && let Some(b) = el
+            .get_attr("border")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&v| v > 0.0)
+    {
+        out.push_str(&format!("border-width:{b}px;border-style:solid;"));
+    }
+    out
+}
+
 struct StyleNodeSlot<'a> {
     id: NodeId,
     dom: Cell<*const StyleDom<'a>>,
     data: ElementDataWrapper,
     has_data: Cell<bool>,
     inline_style: Option<Arc<Locked<PropertyDeclarationBlock>>>,
+    pres_hint: Option<Arc<Locked<PropertyDeclarationBlock>>>,
     state: ElementState,
     selector_flags: Cell<ElementSelectorFlags>,
     local_name: web_atoms::LocalName,
@@ -1786,7 +1948,13 @@ impl<'a> TElement for StyleElement<'a> {
         V: Push<ApplicableDeclarationBlock<'b>>,
         Self: 'b,
     {
-        let _ = hints;
+        if let Some(ref block) = self.0.pres_hint {
+            hints.push(ApplicableDeclarationBlock::from_declarations(
+                style::rule_tree::StyleSourceBorrow::from_declarations(block.borrow_arc()),
+                style::rule_tree::CascadeLevel::new(style::rule_tree::CascadeOrigin::PresHints),
+                style::stylesheets::layer_rule::LayerOrder::root(),
+            ));
+        }
     }
 
     fn local_name(&self) -> &web_atoms::LocalName {

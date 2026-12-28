@@ -465,27 +465,213 @@ impl Document {
     }
 
     pub fn query_selector_simple(&self, selector: &str) -> Vec<NodeId> {
-        let sel = selector.trim();
-        if sel.is_empty() {
+        self.query_selector_within(self.root, selector)
+    }
+
+    pub fn query_selector_within(&self, scope: NodeId, selector: &str) -> Vec<NodeId> {
+        let complexes = parse_selector_list(selector);
+        if complexes.is_empty() {
             return Vec::new();
         }
         let mut results = Vec::new();
-        self.walk_preorder(self.root, &mut |id| {
-            let Some(el) = self.nodes[id.0].as_element() else {
+        self.walk_preorder(scope, &mut |id| {
+            if id == scope {
                 return;
-            };
-            let matched = if let Some(id_name) = sel.strip_prefix('#') {
-                el.id_attr.as_deref() == Some(id_name)
-            } else if let Some(cls) = sel.strip_prefix('.') {
-                el.has_class(cls)
-            } else {
-                el.tag_name.eq_ignore_ascii_case(sel)
-            };
-            if matched {
+            }
+            if self.nodes[id.0].as_element().is_none() {
+                return;
+            }
+            if complexes.iter().any(|chain| self.matches_complex(id, chain, None)) {
                 results.push(id);
             }
         });
         results
+    }
+
+    pub fn matches_selector(&self, id: NodeId, selector: &str) -> bool {
+        if self.nodes.get(id.0).and_then(|n| n.as_element()).is_none() {
+            return false;
+        }
+        let complexes = parse_selector_list(selector);
+        complexes.iter().any(|chain| self.matches_complex(id, chain, None))
+    }
+
+    fn element_siblings(&self, id: NodeId) -> Vec<NodeId> {
+        let Some(parent) = self.nodes.get(id.0).and_then(|n| n.parent) else {
+            return Vec::new();
+        };
+        self.nodes[parent.0]
+            .children
+            .iter()
+            .copied()
+            .filter(|cid| self.nodes[cid.0].as_element().is_some())
+            .collect()
+    }
+
+    fn prev_element_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let parent = self.nodes.get(id.0)?.parent?;
+        let mut prev = None;
+        for &cid in &self.nodes[parent.0].children {
+            if cid == id {
+                return prev;
+            }
+            if self.nodes[cid.0].as_element().is_some() {
+                prev = Some(cid);
+            }
+        }
+        None
+    }
+
+    fn matches_complex(
+        &self,
+        id: NodeId,
+        chain: &[(Combinator, CompoundSelector)],
+        idx_opt: Option<usize>,
+    ) -> bool {
+        if chain.is_empty() {
+            return false;
+        }
+        let idx = idx_opt.unwrap_or(chain.len() - 1);
+        let (comb, ref compound) = chain[idx];
+        if !self.matches_compound(id, compound) {
+            return false;
+        }
+        if idx == 0 {
+            return true;
+        }
+        match comb {
+            Combinator::None => true,
+            Combinator::Child => {
+                let Some(parent) = self.nodes[id.0].parent else {
+                    return false;
+                };
+                self.nodes[parent.0].as_element().is_some()
+                    && self.matches_complex(parent, chain, Some(idx - 1))
+            }
+            Combinator::Descendant => {
+                let mut cur = self.nodes[id.0].parent;
+                while let Some(pid) = cur {
+                    if self.nodes[pid.0].as_element().is_some()
+                        && self.matches_complex(pid, chain, Some(idx - 1))
+                    {
+                        return true;
+                    }
+                    cur = self.nodes[pid.0].parent;
+                }
+                false
+            }
+            Combinator::AdjacentSibling => {
+                let Some(prev) = self.prev_element_sibling(id) else {
+                    return false;
+                };
+                self.matches_complex(prev, chain, Some(idx - 1))
+            }
+            Combinator::GeneralSibling => {
+                let mut cur = self.prev_element_sibling(id);
+                while let Some(prev) = cur {
+                    if self.matches_complex(prev, chain, Some(idx - 1)) {
+                        return true;
+                    }
+                    cur = self.prev_element_sibling(prev);
+                }
+                false
+            }
+        }
+    }
+
+    fn matches_compound(&self, id: NodeId, comp: &CompoundSelector) -> bool {
+        if comp.invalid {
+            return false;
+        }
+        let Some(el) = self.nodes[id.0].as_element() else {
+            return false;
+        };
+        if let Some(ref tag) = comp.tag
+            && !el.tag_name.eq_ignore_ascii_case(tag)
+        {
+            return false;
+        }
+        if let Some(ref req_id) = comp.id
+            && el.id_attr.as_deref() != Some(req_id.as_str())
+        {
+            return false;
+        }
+        for cls in &comp.classes {
+            if !el.has_class(cls) {
+                return false;
+            }
+        }
+        for attr in &comp.attrs {
+            let Some(val) = el.get_attr(&attr.name) else {
+                return false;
+            };
+            if let Some(ref op) = attr.op {
+                let (lhs, rhs) = if attr.case_insensitive {
+                    (val.to_ascii_lowercase(), attr.value.to_ascii_lowercase())
+                } else {
+                    (val.to_string(), attr.value.clone())
+                };
+                let ok = match op {
+                    AttrOp::Exact => lhs == rhs,
+                    AttrOp::Includes => !rhs.is_empty() && lhs.split_ascii_whitespace().any(|w| w == rhs),
+                    AttrOp::DashMatch => lhs == rhs || lhs.starts_with(&format!("{rhs}-")),
+                    AttrOp::Prefix => !rhs.is_empty() && lhs.starts_with(&rhs),
+                    AttrOp::Suffix => !rhs.is_empty() && lhs.ends_with(&rhs),
+                    AttrOp::Substring => !rhs.is_empty() && lhs.contains(&rhs),
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        for pseudo in &comp.pseudos {
+            let ok = match pseudo {
+                PseudoMatcher::Not(inner) => !self.matches_selector(id, inner),
+                PseudoMatcher::Is(inner) => self.matches_selector(id, inner),
+                PseudoMatcher::FirstChild => {
+                    self.element_siblings(id).first().copied() == Some(id)
+                }
+                PseudoMatcher::LastChild => {
+                    self.element_siblings(id).last().copied() == Some(id)
+                }
+                PseudoMatcher::OnlyChild => {
+                    let sibs = self.element_siblings(id);
+                    sibs.len() == 1 && sibs[0] == id
+                }
+                PseudoMatcher::NthChild { a, b } => {
+                    let sibs = self.element_siblings(id);
+                    if let Some(pos) = sibs.iter().position(|&s| s == id) {
+                        let idx1 = (pos + 1) as i32;
+                        if *a == 0 {
+                            idx1 == *b
+                        } else {
+                            let diff = idx1 - *b;
+                            diff % *a == 0 && diff / *a >= 0
+                        }
+                    } else {
+                        false
+                    }
+                }
+                PseudoMatcher::Empty => self.nodes[id.0].children.is_empty(),
+                PseudoMatcher::Root => el.tag_name.eq_ignore_ascii_case("html"),
+                PseudoMatcher::Checked => el.get_attr("checked").is_some(),
+                PseudoMatcher::Disabled => el.get_attr("disabled").is_some(),
+                PseudoMatcher::Enabled => {
+                    matches!(
+                        el.tag_name.as_str(),
+                        "button" | "input" | "select" | "textarea" | "option" | "optgroup"
+                    ) && el.get_attr("disabled").is_none()
+                }
+                PseudoMatcher::Link => {
+                    matches!(el.tag_name.as_str(), "a" | "area") && el.get_attr("href").is_some()
+                }
+                PseudoMatcher::Never => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn collect_stylesheets(&self) -> (Vec<String>, Vec<String>) {
@@ -513,6 +699,50 @@ impl Document {
             }
         });
         (inline_css, external_urls)
+    }
+
+    pub fn collect_import_maps(&self) -> Vec<String> {
+        let mut maps = Vec::new();
+        self.walk_preorder(self.root, &mut |id| {
+            let Some(el) = self.nodes[id.0].as_element() else {
+                return;
+            };
+            if el.tag_name == "script"
+                && el
+                    .get_attr("type")
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("importmap"))
+            {
+                let text = self.text_content(id);
+                if !text.trim().is_empty() {
+                    maps.push(text);
+                }
+            }
+        });
+        maps
+    }
+
+    pub fn collect_module_preloads(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        let base = self.effective_base_url();
+        let Ok(parsed_base) = url::Url::parse(&base) else {
+            return urls;
+        };
+        self.walk_preorder(self.root, &mut |id| {
+            let Some(el) = self.nodes[id.0].as_element() else {
+                return;
+            };
+            if el.tag_name == "link"
+                && let Some(rel) = el.get_attr("rel")
+                && rel
+                    .split_ascii_whitespace()
+                    .any(|r| r.eq_ignore_ascii_case("modulepreload"))
+                && let Some(href) = el.get_attr("href")
+                && let Ok(joined) = parsed_base.join(href.trim())
+            {
+                urls.push(joined.to_string());
+            }
+        });
+        urls
     }
 
     pub fn collect_scripts(&self) -> Vec<ScriptEntry> {
@@ -1072,6 +1302,509 @@ impl TreeSink for DomTreeSink {
 #[allow(dead_code)]
 fn _assert_expanded_name(_n: ExpandedName<'_>) {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Combinator {
+    None,
+    Descendant,
+    Child,
+    AdjacentSibling,
+    GeneralSibling,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AttrOp {
+    Exact,
+    Includes,
+    DashMatch,
+    Prefix,
+    Suffix,
+    Substring,
+}
+
+#[derive(Clone, Debug)]
+struct AttrMatcher {
+    name: String,
+    op: Option<AttrOp>,
+    value: String,
+    case_insensitive: bool,
+}
+
+#[derive(Clone, Debug)]
+enum PseudoMatcher {
+    Not(String),
+    Is(String),
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    NthChild { a: i32, b: i32 },
+    Empty,
+    Root,
+    Checked,
+    Disabled,
+    Enabled,
+    Link,
+    Never,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CompoundSelector {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+    attrs: Vec<AttrMatcher>,
+    pseudos: Vec<PseudoMatcher>,
+    invalid: bool,
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => paren += 1,
+            ')' => paren = (paren - 1).max(0),
+            '[' => bracket += 1,
+            ']' => bracket = (bracket - 1).max(0),
+            ',' if paren == 0 && bracket == 0 => {
+                let s = input[start..idx].trim();
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn parse_selector_list(selector: &str) -> Vec<Vec<(Combinator, CompoundSelector)>> {
+    split_top_level_commas(selector)
+        .into_iter()
+        .filter_map(parse_complex_selector)
+        .collect()
+}
+
+fn parse_complex_selector(sel: &str) -> Option<Vec<(Combinator, CompoundSelector)>> {
+    let s = sel.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut tokens: Vec<(Combinator, CompoundSelector)> = Vec::new();
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut i = 0usize;
+    let mut pending_comb = Combinator::None;
+
+    while i < chars.len() {
+        while i < chars.len() && chars[i].1.is_ascii_whitespace() {
+            if !tokens.is_empty() && pending_comb == Combinator::None {
+                pending_comb = Combinator::Descendant;
+            }
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let ch = chars[i].1;
+        if matches!(ch, '>' | '+' | '~') {
+            if tokens.is_empty() {
+                return None;
+            }
+            pending_comb = match ch {
+                '>' => Combinator::Child,
+                '+' => Combinator::AdjacentSibling,
+                _ => Combinator::GeneralSibling,
+            };
+            i += 1;
+            while i < chars.len() && chars[i].1.is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+
+        let comp_start = chars[i].0;
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut quote: Option<char> = None;
+        let mut escape = false;
+        while i < chars.len() {
+            let c = chars[i].1;
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if let Some(q) = quote {
+                if c == '\\' {
+                    escape = true;
+                } else if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match c {
+                '\\' => escape = true,
+                '"' | '\'' => quote = Some(c),
+                '(' => paren += 1,
+                ')' => paren = (paren - 1).max(0),
+                '[' => bracket += 1,
+                ']' => bracket = (bracket - 1).max(0),
+                c if paren == 0 && bracket == 0 && (c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~')) => {
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let comp_end = if i < chars.len() { chars[i].0 } else { s.len() };
+        let comp_str = &s[comp_start..comp_end];
+        let comp = parse_compound_selector(comp_str);
+        tokens.push((pending_comb, comp));
+        pending_comb = Combinator::None;
+    }
+
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
+fn read_css_ident(s: &str, start: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut i = start;
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        let rest = &s[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '\\' {
+            i += 1;
+            if i < bytes.len() {
+                let esc = s[i..].chars().next().unwrap();
+                out.push(esc);
+                i += esc.len_utf8();
+            }
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || !ch.is_ascii() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (out, i)
+}
+
+fn parse_compound_selector(input: &str) -> CompoundSelector {
+    let mut comp = CompoundSelector::default();
+    let mut i = 0usize;
+    let len = input.len();
+    let mut first = true;
+
+    while i < len {
+        let ch = input[i..].chars().next().unwrap();
+        if ch == '*' && first {
+            first = false;
+            i += 1;
+            continue;
+        }
+        if first && (ch.is_ascii_alphabetic() || ch == '_' || !ch.is_ascii()) {
+            first = false;
+            let (ident, next_i) = read_css_ident(input, i);
+            i = next_i;
+            if i < len && input.as_bytes()[i] == b'|' {
+                i += 1;
+                if i < len && input.as_bytes()[i] == b'*' {
+                    i += 1;
+                } else {
+                    let (local, next2) = read_css_ident(input, i);
+                    i = next2;
+                    if !local.is_empty() {
+                        comp.tag = Some(local);
+                    }
+                }
+            } else if !ident.is_empty() {
+                comp.tag = Some(ident);
+            }
+            continue;
+        }
+        first = false;
+        match ch {
+            '#' => {
+                i += 1;
+                let (id, next_i) = read_css_ident(input, i);
+                i = next_i;
+                if id.is_empty() {
+                    comp.invalid = true;
+                } else {
+                    comp.id = Some(id);
+                }
+            }
+            '.' => {
+                i += 1;
+                let (cls, next_i) = read_css_ident(input, i);
+                i = next_i;
+                if cls.is_empty() {
+                    comp.invalid = true;
+                } else {
+                    comp.classes.push(cls);
+                }
+            }
+            '[' => {
+                if let Some((attr, next_i)) = parse_attr_matcher(input, i) {
+                    comp.attrs.push(attr);
+                    i = next_i;
+                } else {
+                    comp.invalid = true;
+                    break;
+                }
+            }
+            ':' => {
+                if input[i..].starts_with("::") {
+                    comp.pseudos.push(PseudoMatcher::Never);
+                    break;
+                }
+                i += 1;
+                let (pname, next_i) = read_css_ident(input, i);
+                i = next_i;
+                let mut arg: Option<String> = None;
+                if i < len && input.as_bytes()[i] == b'(' {
+                    let start_arg = i + 1;
+                    let mut depth = 1i32;
+                    let mut j = start_arg;
+                    let mut q: Option<char> = None;
+                    while j < len && depth > 0 {
+                        let c = input[j..].chars().next().unwrap();
+                        if let Some(qc) = q {
+                            if c == qc {
+                                q = None;
+                            }
+                        } else {
+                            match c {
+                                '"' | '\'' => q = Some(c),
+                                '(' => depth += 1,
+                                ')' => depth -= 1,
+                                _ => {}
+                            }
+                        }
+                        if depth > 0 {
+                            j += c.len_utf8();
+                        } else {
+                            arg = Some(input[start_arg..j].trim().to_string());
+                            j += 1;
+                            break;
+                        }
+                    }
+                    i = j;
+                }
+                let lower_name = pname.to_ascii_lowercase();
+                match lower_name.as_str() {
+                    "not" => comp.pseudos.push(PseudoMatcher::Not(arg.unwrap_or_default())),
+                    "is" | "where" => comp.pseudos.push(PseudoMatcher::Is(arg.unwrap_or_default())),
+                    "first-child" => comp.pseudos.push(PseudoMatcher::FirstChild),
+                    "last-child" => comp.pseudos.push(PseudoMatcher::LastChild),
+                    "only-child" => comp.pseudos.push(PseudoMatcher::OnlyChild),
+                    "empty" => comp.pseudos.push(PseudoMatcher::Empty),
+                    "root" => comp.pseudos.push(PseudoMatcher::Root),
+                    "checked" => comp.pseudos.push(PseudoMatcher::Checked),
+                    "disabled" => comp.pseudos.push(PseudoMatcher::Disabled),
+                    "enabled" => comp.pseudos.push(PseudoMatcher::Enabled),
+                    "link" => comp.pseudos.push(PseudoMatcher::Link),
+                    "nth-child" => {
+                        if let Some((a, b)) = parse_nth_expr(arg.as_deref().unwrap_or("")) {
+                            comp.pseudos.push(PseudoMatcher::NthChild { a, b });
+                        } else {
+                            comp.pseudos.push(PseudoMatcher::Never);
+                        }
+                    }
+                    _ => comp.pseudos.push(PseudoMatcher::Never),
+                }
+            }
+            _ => {
+                comp.invalid = true;
+                break;
+            }
+        }
+    }
+    comp
+}
+
+fn parse_attr_matcher(input: &str, start: usize) -> Option<(AttrMatcher, usize)> {
+    let mut i = start + 1;
+    let len = input.len();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    while i < len {
+        let ch = input[i..].chars().next().unwrap();
+        if escape {
+            escape = false;
+            i += ch.len_utf8();
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        match ch {
+            '\\' => escape = true,
+            '"' | '\'' => quote = Some(ch),
+            ']' => break,
+            _ => {}
+        }
+        i += ch.len_utf8();
+    }
+    if i >= len || input.as_bytes()[i] != b']' {
+        return None;
+    }
+    let inner = input[start + 1..i].trim();
+    let next_i = i + 1;
+    if inner.is_empty() {
+        return None;
+    }
+    let (name_raw, op_pos) = {
+        let mut p = 0usize;
+        while p < inner.len() {
+            let b = inner.as_bytes()[p];
+            if b.is_ascii_whitespace() || matches!(b, b'=' | b'~' | b'|' | b'^' | b'$' | b'*') {
+                break;
+            }
+            p += 1;
+        }
+        (inner[..p].trim(), p)
+    };
+    if name_raw.is_empty() {
+        return None;
+    }
+    let rest = inner[op_pos..].trim_start();
+    if rest.is_empty() {
+        return Some((
+            AttrMatcher {
+                name: name_raw.to_string(),
+                op: None,
+                value: String::new(),
+                case_insensitive: false,
+            },
+            next_i,
+        ));
+    }
+    let (op, after_op) = if let Some(r) = rest.strip_prefix("~=") {
+        (AttrOp::Includes, r)
+    } else if let Some(r) = rest.strip_prefix("|=") {
+        (AttrOp::DashMatch, r)
+    } else if let Some(r) = rest.strip_prefix("^=") {
+        (AttrOp::Prefix, r)
+    } else if let Some(r) = rest.strip_prefix("$=") {
+        (AttrOp::Suffix, r)
+    } else if let Some(r) = rest.strip_prefix("*=") {
+        (AttrOp::Substring, r)
+    } else {
+        let r = rest.strip_prefix('=')?;
+        (AttrOp::Exact, r)
+    };
+    let mut val_rest = after_op.trim();
+    let mut case_insensitive = false;
+    let value = if val_rest.starts_with('"') || val_rest.starts_with('\'') {
+        let q = val_rest.chars().next().unwrap();
+        let mut v = String::new();
+        let mut idx = 1usize;
+        let mut esc = false;
+        while idx < val_rest.len() {
+            let c = val_rest[idx..].chars().next().unwrap();
+            if esc {
+                v.push(c);
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == q {
+                idx += 1;
+                break;
+            } else {
+                v.push(c);
+            }
+            idx += c.len_utf8();
+        }
+        val_rest = val_rest[idx..].trim();
+        if val_rest.eq_ignore_ascii_case("i") {
+            case_insensitive = true;
+        }
+        v
+    } else {
+        let parts: Vec<&str> = val_rest.split_ascii_whitespace().collect();
+        if parts.len() >= 2 && parts[1].eq_ignore_ascii_case("i") {
+            case_insensitive = true;
+        }
+        parts.first().copied().unwrap_or("").to_string()
+    };
+    Some((
+        AttrMatcher {
+            name: name_raw.to_string(),
+            op: Some(op),
+            value,
+            case_insensitive,
+        },
+        next_i,
+    ))
+}
+
+fn parse_nth_expr(expr: &str) -> Option<(i32, i32)> {
+    let s: String = expr
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if s == "odd" {
+        return Some((2, 1));
+    }
+    if s == "even" {
+        return Some((2, 0));
+    }
+    if let Ok(n) = s.parse::<i32>() {
+        return Some((0, n));
+    }
+    if let Some((a_part, b_part)) = s.split_once('n') {
+        let a = match a_part {
+            "" | "+" => 1,
+            "-" => -1,
+            other => other.parse::<i32>().ok()?,
+        };
+        let b = if b_part.is_empty() {
+            0
+        } else {
+            b_part.parse::<i32>().ok()?
+        };
+        return Some((a, b));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,5 +1855,41 @@ mod tests {
         doc.insert_before(f, span2, Some(go));
         assert!(doc.outer_html(f).contains("<span>cloned</span>"));
         assert!(doc.ancestor_chain(go).len() >= 4);
+    }
+
+    #[test]
+    fn supports_complex_css_selectors_and_import_maps() {
+        let html = r#"<!doctype html>
+        <html>
+          <head>
+            <script type="importmap">{"imports":{"lit":"/js/lit.js"}}</script>
+          </head>
+          <body>
+            <div id="root" class="container theme-dark">
+              <ul class="nav">
+                <li class="item active"><a href="/home" data-testid="home-link">Home</a></li>
+                <li class="item"><a href="/about" data-testid="about-link">About</a></li>
+              </ul>
+              <input type="email" name="email" required />
+            </div>
+          </body>
+        </html>"#;
+        let doc = Document::parse_html(html, "https://example.com/");
+        assert_eq!(doc.query_selector_simple("div#root.theme-dark").len(), 1);
+        assert_eq!(
+            doc.query_selector_simple("ul.nav > li:not(.active) a[data-testid^='about']").len(),
+            1
+        );
+        assert_eq!(
+            doc.query_selector_simple("li + li > a, input[name=\"email\"][required]").len(),
+            2
+        );
+        assert_eq!(
+            doc.query_selector_simple("ul.nav > li:first-child").len(),
+            1
+        );
+        let root_id = doc.get_element_by_id("root").unwrap();
+        assert!(doc.matches_selector(root_id, "body > div.container#root"));
+        assert_eq!(doc.collect_import_maps().len(), 1);
     }
 }

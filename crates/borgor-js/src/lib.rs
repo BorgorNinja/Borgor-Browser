@@ -16,17 +16,29 @@ use canvas2d::CanvasSurface;
 use idb::IndexedDbStore;
 use mozjs::context::{JSContext, RawJSContext};
 use mozjs::gc::{Handle, RootedTraceableBox};
-use mozjs::jsapi::{CallArgs, Heap, JSObject, OnNewGlobalHookOption, Value};
-use mozjs::jsval::{BooleanValue, Int32Value, NullValue, StringValue, UndefinedValue};
+use mozjs::jsapi::JS::{
+    ColumnNumberOneOrigin, CompileJsonModule1 as RawCompileJsonModule1,
+    CompileModule1 as RawCompileModule1, CurrentGlobalOrNull, FinishLoadingImportedModule,
+    FinishLoadingImportedModuleFailed, GetModuleRequestSpecifier, GetModuleRequestType,
+    LoadRequestedModules, ModuleErrorBehaviour, ModuleType, PromiseRejectionHandlingState,
+    SetModuleLoadHook, SetModuleMetadataHook, SetPromiseRejectionTrackerCallback,
+    ThrowOnModuleEvaluationFailure,
+};
+use mozjs::jsapi::{
+    CallArgs, Heap, JSObject, JSPROP_ENUMERATE, JS_GetScriptFilename, OnNewGlobalHookOption, Value,
+};
+use mozjs::jsval::{BooleanValue, Int32Value, NullValue, ObjectValue, StringValue, UndefinedValue};
 use mozjs::realm::AutoRealm;
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{
-    EncodeStringToUTF8, JS_ClearPendingException, JS_DefineFunction, JS_GetPendingException,
-    JS_NewGlobalObject, JS_NewStringCopyN,
+    EncodeStringToUTF8, GetWeakMapEntry, IsPromiseObject, JS_ClearPendingException,
+    JS_DefineFunction, JS_DefineProperty, JS_GetPendingException, JS_GetProperty,
+    JS_NewGlobalObject, JS_NewPlainObject, JS_NewStringCopyN, JS_SetProperty, ModuleEvaluate,
+    ModuleLink, NewWeakMapObject, SetWeakMapEntry,
 };
 use mozjs::rust::{
     CompileOptionsWrapper, JSEngine, JSEngineHandle, RealmOptions, Runtime, SIMPLE_GLOBAL_CLASS,
-    evaluate_script,
+    evaluate_script, transform_str_to_source_text,
 };
 use url::Url;
 use websocket::{WsConnection, WsEvent};
@@ -166,6 +178,13 @@ impl JsRuntimeOwner {
                 runtime.cx_no_gc(),
                 queue.cast::<mozjs::jsapi::JS::JobQueue>(),
             );
+            SetModuleLoadHook(runtime.rt(), Some(borgor_module_load_hook));
+            SetModuleMetadataHook(runtime.rt(), Some(borgor_module_metadata_hook));
+            SetPromiseRejectionTrackerCallback(
+                runtime.cx_no_gc().raw_cx_no_gc(),
+                Some(borgor_rejection_tracker),
+                ptr::null_mut(),
+            );
             queue
         };
         Self {
@@ -225,6 +244,7 @@ pub struct JsSharedState {
     pub mutation_queue: Vec<MutationEventRecord>,
     pub layout_metrics_changed: bool,
     pub fetch_cb: Option<FetchCallback>,
+    pub import_map: HashMap<String, String>,
     pub dom_dirty: bool,
 }
 
@@ -239,6 +259,18 @@ impl std::fmt::Debug for JsSharedState {
 
 impl JsSharedState {
     pub fn new(doc: Document, dark_mode: bool, viewport_width: f32, viewport_height: f32) -> Self {
+        let mut import_map = HashMap::new();
+        for raw_json in doc.collect_import_maps() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_json)
+                && let Some(imports) = val.get("imports").and_then(|v| v.as_object())
+            {
+                for (k, v) in imports {
+                    if let Some(target) = v.as_str() {
+                        import_map.insert(k.clone(), target.to_string());
+                    }
+                }
+            }
+        }
         Self {
             doc,
             console_logs: Vec::new(),
@@ -266,6 +298,7 @@ impl JsSharedState {
             mutation_queue: Vec::new(),
             layout_metrics_changed: false,
             fetch_cb: None,
+            import_map,
             dom_dirty: false,
         }
     }
@@ -398,6 +431,8 @@ impl JsSession {
                 (c"__borgor_set_title", Some(native_set_title), 1),
                 (c"__borgor_query", Some(native_query), 1),
                 (c"__borgor_query_all", Some(native_query_all), 1),
+                (c"__borgor_query_within", Some(native_query_within), 2),
+                (c"__borgor_matches", Some(native_matches), 2),
                 (c"__borgor_get_text", Some(native_get_text), 1),
                 (c"__borgor_set_text", Some(native_set_text), 2),
                 (c"__borgor_set_html", Some(native_set_html), 2),
@@ -572,120 +607,105 @@ impl JsSession {
         }
     }
 
-    /// Evaluate ES `<script type="module">` by resolving `import ... from "..."` and `export` declarations.
+    /// Evaluate ES `<script type="module">` natively via SpiderMonkey's ES module loader, import maps, and `import.meta.url`.
     pub fn evaluate_module(
         &mut self,
         source: &str,
         module_url: &str,
         resolver: &dyn Fn(&str) -> Option<String>,
     ) -> Result<String, String> {
-        let mut visited = std::collections::HashSet::new();
-        self.evaluate_module_inner(source, module_url, resolver, &mut visited)
-    }
+        let _guard = ActiveStateGuard::enter(self.shared.clone());
+        let _mod_guard = ModuleResolverGuard::enter(resolver);
+        MOD_LOAD_STACK.with(|s| s.borrow_mut().push((false, None)));
 
-    fn evaluate_module_inner(
-        &mut self,
-        source: &str,
-        module_url: &str,
-        resolver: &dyn Fn(&str) -> Option<String>,
-        visited: &mut std::collections::HashSet<String>,
-    ) -> Result<String, String> {
-        if !visited.insert(module_url.to_string()) {
-            return Ok(String::new());
-        }
-        let base = Url::parse(module_url).ok();
-        let mut transformed = String::new();
-        transformed.push_str("const __exports = {};\nconst import_meta = { url: ");
-        transformed.push_str(&js_quote(module_url));
-        transformed.push_str(" };\n");
+        let eval_res = {
+            let mut rt_ref = self.runtime.borrow_mut();
+            let cx = rt_ref.cx();
+            let cname = CString::new(module_url).unwrap_or_else(|_| c"module.js".to_owned());
 
-        // Normalize minified single-line `import...from"...";` and `export...;` boundaries
-        let mut rest_src = source.replace("import.meta", "import_meta");
-        loop {
-            let trimmed = rest_src.trim_start();
-            if let Some(after_imp) = trimmed.strip_prefix("import")
-                && matches!(after_imp.chars().next(), Some(' ' | '{' | '*' | '"' | '\''))
-                && let Some(semi) = after_imp.find(';')
-            {
-                let stmt = after_imp[..semi].trim();
-                let next_tail = after_imp[semi + 1..].to_string();
-                if let Some((bindings, spec_part)) = stmt.rsplit_once("from") {
-                    let dep_spec = spec_part.trim().trim_matches(|c| c == '"' || c == '\'');
-                    let resolved_dep = base
-                        .as_ref()
-                        .and_then(|b| b.join(dep_spec).ok())
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| dep_spec.to_string());
-                    if !visited.contains(&resolved_dep)
-                        && let Some(dep_src) = resolver(&resolved_dep)
-                    {
-                        let _ = self.evaluate_module_inner(&dep_src, &resolved_dep, resolver, visited);
-                    }
-                    let b = bindings.trim();
-                    let mod_expr = format!("(globalThis.__borgor_modules[{}] || {{}})", js_quote(&resolved_dep));
-                    if b.starts_with('{') && b.ends_with('}') {
-                        let fixed_b = b.replace(" as ", ": ");
-                        transformed.push_str(&format!("const {fixed_b} = {mod_expr};\n"));
-                    } else if let Some(ns) = b.strip_prefix("* as ").or_else(|| b.strip_prefix("*as ")) {
-                        transformed.push_str(&format!("const {} = {mod_expr};\n", ns.trim()));
-                    } else if !b.is_empty() {
-                        transformed.push_str(&format!("const {b} = {mod_expr}.default;\n"));
-                    }
+            unsafe {
+                let mut realm = AutoRealm::new_from_handle(cx, self.global.handle());
+                let (global_handle, cx) = realm.global_and_reborrow();
+
+                rooted!(&in(cx) let mut mod_obj = RawCompileModule1(
+                    cx.raw_cx(),
+                    CompileOptionsWrapper::new(cx, cname, 1).ptr,
+                    &mut transform_str_to_source_text(source),
+                ));
+                if mod_obj.get().is_null() {
+                    let msg = take_pending_exception(cx);
+                    Err(msg)
                 } else {
-                    let dep_spec = stmt.trim_matches(|c| c == '"' || c == '\'');
-                    if !dep_spec.is_empty() {
-                        let resolved_dep = base
-                            .as_ref()
-                            .and_then(|b| b.join(dep_spec).ok())
-                            .map(|u| u.to_string())
-                            .unwrap_or_else(|| dep_spec.to_string());
-                        if !visited.contains(&resolved_dep)
-                            && let Some(dep_src) = resolver(&resolved_dep)
-                        {
-                            let _ = self.evaluate_module_inner(&dep_src, &resolved_dep, resolver, visited);
+                    let cache_obj = get_or_init_mod_cache(cx, global_handle);
+                    rooted!(&in(cx) let cache_root = cache_obj);
+                    if let Ok(ckey) = CString::new(module_url) {
+                        rooted!(&in(cx) let mval = ObjectValue(mod_obj.get()));
+                        let _ = JS_SetProperty(cx, cache_root.handle(), ckey.as_ptr(), mval.handle());
+                    }
+                    register_module_url(cx, global_handle, mod_obj.handle(), module_url);
+
+                    rooted!(&in(cx) let undef = UndefinedValue());
+                    let load_started = LoadRequestedModules(
+                        cx.raw_cx(),
+                        mod_obj.handle().into(),
+                        undef.handle().into(),
+                        Some(mod_load_resolved_cb),
+                        Some(mod_load_rejected_cb),
+                    );
+                    if !load_started {
+                        Err(take_pending_exception(cx))
+                    } else {
+                        mozjs::rust::wrappers2::RunJobs(cx);
+                        let (done, rej_msg) = MOD_LOAD_STACK
+                            .with(|s| s.borrow_mut().pop().unwrap_or((false, None)));
+                        if let Some(err) = rej_msg {
+                            Err(err)
+                        } else if !done {
+                            Err(format!("Timed out loading module dependencies for {module_url}"))
+                        } else if !ModuleLink(cx, mod_obj.handle()) {
+                            Err(take_pending_exception(cx))
+                        } else {
+                            rooted!(&in(cx) let mut rval = UndefinedValue());
+                            if !ModuleEvaluate(cx, mod_obj.handle(), rval.handle_mut()) {
+                                Err(take_pending_exception(cx))
+                            } else {
+                                mozjs::rust::wrappers2::RunJobs(cx);
+                                if rval.get().is_object() {
+                                    rooted!(&in(cx) let eval_prom = rval.get().to_object());
+                                    if !ThrowOnModuleEvaluationFailure(
+                                        cx.raw_cx(),
+                                        eval_prom.handle().into(),
+                                        ModuleErrorBehaviour::ThrowModuleErrorsSync,
+                                    ) {
+                                        Err(take_pending_exception(cx))
+                                    } else {
+                                        Ok(String::new())
+                                    }
+                                } else {
+                                    Ok(js_value_to_string(cx, rval.handle()))
+                                }
+                            }
                         }
                     }
                 }
-                rest_src = next_tail;
-                continue;
             }
-            break;
-        }
+        };
 
-        for line in rest_src.lines() {
-            let trimmed = line.trim();
-            if let Some(after_exp) = trimmed.strip_prefix("export default ") {
-                transformed.push_str(&format!("__exports.default = {after_exp}\n"));
-            } else if let Some(after_fn) = trimmed.strip_prefix("export function ") {
-                let name = after_fn.split('(').next().unwrap_or("").trim();
-                transformed.push_str(&format!("function {after_fn}\n__exports.{name} = {name};\n"));
-            } else if let Some(after_c) = trimmed.strip_prefix("export const ") {
-                if let Some((lhs, rhs)) = after_c.split_once('=') {
-                    let name = lhs.trim();
-                    transformed.push_str(&format!("const {name} = {rhs}\n__exports.{name} = {name};\n"));
-                } else {
-                    transformed.push_str(line);
-                    transformed.push('\n');
-                }
-            } else if let Some(after_l) = trimmed.strip_prefix("export let ") {
-                if let Some((lhs, rhs)) = after_l.split_once('=') {
-                    let name = lhs.trim();
-                    transformed.push_str(&format!("let {name} = {rhs}\n__exports.{name} = {name};\n"));
-                } else {
-                    transformed.push_str(line);
-                    transformed.push('\n');
-                }
-            } else {
-                transformed.push_str(line);
-                transformed.push('\n');
+        if let Err(ref err_msg) = eval_res {
+            if let Ok(mut st) = self.shared.lock() {
+                st.console_logs.push(ConsoleEntry {
+                    level: ConsoleLevel::Error,
+                    message: err_msg.clone(),
+                });
+            }
+        } else {
+            self.flush_observers();
+            let mut rt_ref = self.runtime.borrow_mut();
+            unsafe {
+                mozjs::rust::wrappers2::RunJobs(rt_ref.cx());
             }
         }
-        transformed.push_str(&format!(
-            "globalThis.__borgor_modules[{}] = __exports;\n",
-            js_quote(module_url)
-        ));
-        let wrapped = format!("(function() {{\n{transformed}\n}})();");
-        self.evaluate(&wrapped, module_url)
+        eval_res
     }
 
     pub fn dispatch_node_event(&mut self, node_id: NodeId, event_name: &str) {
@@ -757,6 +777,412 @@ impl JsSession {
             let _ = self.evaluate(&code, "borgor://timer.js");
         }
         count
+    }
+}
+
+type ModuleResolverFn<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
+thread_local! {
+    static ACTIVE_MOD_RESOLVER: RefCell<Option<*const ModuleResolverFn<'static>>> = const { RefCell::new(None) };
+    static MOD_LOAD_STACK: RefCell<Vec<(bool, Option<String>)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ModuleResolverGuard;
+
+impl ModuleResolverGuard {
+    fn enter<'a>(resolver: &'a ModuleResolverFn<'a>) -> Self {
+        let ptr: *const ModuleResolverFn<'a> = resolver as *const ModuleResolverFn<'a>;
+        // Transmute lifetime for the duration of the synchronous evaluate_module frame.
+        let static_ptr: *const ModuleResolverFn<'static> = unsafe { std::mem::transmute(ptr) };
+        ACTIVE_MOD_RESOLVER.with(|slot| {
+            *slot.borrow_mut() = Some(static_ptr);
+        });
+        Self
+    }
+}
+
+impl Drop for ModuleResolverGuard {
+    fn drop(&mut self) {
+        ACTIVE_MOD_RESOLVER.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+fn resolve_module_source(resolved_url: &str) -> Option<String> {
+    let from_resolver = ACTIVE_MOD_RESOLVER.with(|slot| {
+        let ptr = (*slot.borrow())?;
+        unsafe { (&*ptr)(resolved_url) }
+    });
+    if from_resolver.is_some() {
+        return from_resolver;
+    }
+    let fetch_cb = with_active_state(|st| st.fetch_cb.clone()).flatten()?;
+    fetch_cb("GET", resolved_url, &[], None)
+        .ok()
+        .map(|(_, _, _, body)| body)
+}
+
+fn resolve_specifier_with_import_map(
+    spec: &str,
+    referrer_url: &str,
+    page_url: &str,
+    import_map: &HashMap<String, String>,
+) -> String {
+    let page_base = Url::parse(page_url).ok();
+    if let Some(mapped) = import_map.get(spec) {
+        return page_base
+            .as_ref()
+            .and_then(|b| b.join(mapped).ok())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| mapped.clone());
+    }
+    let mut best_prefix: Option<(&str, &str)> = None;
+    for (k, v) in import_map {
+        if k.ends_with('/')
+            && spec.starts_with(k.as_str())
+            && best_prefix.is_none_or(|(bk, _)| k.len() > bk.len())
+        {
+            best_prefix = Some((k.as_str(), v.as_str()));
+        }
+    }
+    if let Some((prefix, target)) = best_prefix {
+        let joined_raw = format!("{}{}", target, &spec[prefix.len()..]);
+        return page_base
+            .as_ref()
+            .and_then(|b| b.join(&joined_raw).ok())
+            .map(|u| u.to_string())
+            .unwrap_or(joined_raw);
+    }
+    Url::parse(referrer_url)
+        .or_else(|_| Url::parse(page_url))
+        .ok()
+        .and_then(|b| b.join(spec).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| spec.to_string())
+}
+
+unsafe fn take_pending_exception(cx: &mut JSContext) -> String {
+    unsafe {
+        rooted!(&in(cx) let mut exc = UndefinedValue());
+        if JS_GetPendingException(cx, exc.handle_mut()) {
+            JS_ClearPendingException(cx);
+            js_value_to_string(cx, exc.handle())
+        } else {
+            "Uncaught JavaScript module error".to_string()
+        }
+    }
+}
+
+unsafe fn js_string_to_rust(cx: &mut JSContext, s: *mut mozjs::jsapi::JSString) -> String {
+    if s.is_null() {
+        return String::new();
+    }
+    thread_local! {
+        static MOD_TMP_STR: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+    unsafe extern "C" fn cap(msg: *const c_char) {
+        if msg.is_null() {
+            return;
+        }
+        let val = unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned();
+        MOD_TMP_STR.with(|slot| *slot.borrow_mut() = val);
+    }
+    unsafe {
+        rooted!(&in(cx) let rooted_s = s);
+        EncodeStringToUTF8(cx, rooted_s.handle(), cap);
+    }
+    let mut out = String::new();
+    MOD_TMP_STR.with(|slot| std::mem::swap(&mut out, &mut *slot.borrow_mut()));
+    out
+}
+
+unsafe fn get_or_init_mod_cache(
+    cx: &mut JSContext,
+    global: Handle<'_, *mut JSObject>,
+) -> *mut JSObject {
+    unsafe {
+        rooted!(&in(cx) let mut cache_val = UndefinedValue());
+        if JS_GetProperty(
+            cx,
+            global,
+            c"__borgor_mod_cache".as_ptr(),
+            cache_val.handle_mut(),
+        ) && cache_val.get().is_object()
+        {
+            return cache_val.get().to_object();
+        }
+        let obj = JS_NewPlainObject(cx);
+        rooted!(&in(cx) let obj_val = ObjectValue(obj));
+        let _ = JS_SetProperty(cx, global, c"__borgor_mod_cache".as_ptr(), obj_val.handle());
+        obj
+    }
+}
+
+unsafe fn get_or_init_mod_url_map(
+    cx: &mut JSContext,
+    global: Handle<'_, *mut JSObject>,
+) -> *mut JSObject {
+    unsafe {
+        rooted!(&in(cx) let mut map_val = UndefinedValue());
+        if JS_GetProperty(
+            cx,
+            global,
+            c"__borgor_mod_url_map".as_ptr(),
+            map_val.handle_mut(),
+        ) && map_val.get().is_object()
+        {
+            return map_val.get().to_object();
+        }
+        let obj = NewWeakMapObject(cx);
+        rooted!(&in(cx) let obj_val = ObjectValue(obj));
+        let _ = JS_SetProperty(
+            cx,
+            global,
+            c"__borgor_mod_url_map".as_ptr(),
+            obj_val.handle(),
+        );
+        obj
+    }
+}
+
+unsafe fn register_module_url(
+    cx: &mut JSContext,
+    global: Handle<'_, *mut JSObject>,
+    mod_obj: Handle<'_, *mut JSObject>,
+    url: &str,
+) {
+    unsafe {
+        let map_obj = get_or_init_mod_url_map(cx, global);
+        rooted!(&in(cx) let map_root = map_obj);
+        let jstr = JS_NewStringCopyN(cx, url.as_ptr() as *const c_char, url.len());
+        rooted!(&in(cx) let key_val = ObjectValue(mod_obj.get()));
+        rooted!(&in(cx) let url_val = StringValue(&*jstr));
+        let _ = SetWeakMapEntry(cx, map_root.handle(), key_val.handle(), url_val.handle());
+    }
+}
+
+unsafe extern "C" fn mod_load_resolved_cb(
+    _cx: *mut RawJSContext,
+    _host_defined: mozjs::jsapi::JS::Handle<Value>,
+) -> bool {
+    MOD_LOAD_STACK.with(|s| {
+        if let Some(top) = s.borrow_mut().last_mut() {
+            top.0 = true;
+        }
+    });
+    true
+}
+
+unsafe extern "C" fn mod_load_rejected_cb(
+    raw_cx: *mut RawJSContext,
+    _host_defined: mozjs::jsapi::JS::Handle<Value>,
+    error: mozjs::jsapi::JS::Handle<Value>,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let msg = unsafe { js_value_to_string(&mut cx, Handle::from_raw(error)) };
+    MOD_LOAD_STACK.with(|s| {
+        if let Some(top) = s.borrow_mut().last_mut() {
+            *top = (true, Some(msg));
+        }
+    });
+    true
+}
+
+unsafe extern "C" fn borgor_module_load_hook(
+    raw_cx: *mut RawJSContext,
+    referrer: mozjs::jsapi::JS::Handle<*mut mozjs::jsapi::JSScript>,
+    module_request: mozjs::jsapi::JS::Handle<*mut JSObject>,
+    _host_defined: mozjs::jsapi::JS::Handle<Value>,
+    payload: mozjs::jsapi::JS::Handle<Value>,
+    _line: u32,
+    _col: ColumnNumberOneOrigin,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let referrer_url = unsafe {
+        if !referrer.get().is_null() {
+            let p = JS_GetScriptFilename(referrer.get());
+            if !p.is_null() {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    };
+    let spec_ptr = unsafe { GetModuleRequestSpecifier(raw_cx, module_request) };
+    let spec = unsafe { js_string_to_rust(&mut cx, spec_ptr) };
+    let resolved_url = with_active_state(|st| {
+        resolve_specifier_with_import_map(&spec, &referrer_url, &st.doc.base_url, &st.import_map)
+    })
+    .unwrap_or_else(|| spec.clone());
+
+    let global_ptr = unsafe { CurrentGlobalOrNull(raw_cx) };
+    if global_ptr.is_null() {
+        return false;
+    }
+    unsafe {
+        let is_dynamic_import = if payload.get().is_object() {
+            rooted!(&in(&cx) let p_obj = payload.get().to_object());
+            IsPromiseObject(p_obj.handle())
+        } else {
+            false
+        };
+
+        rooted!(&in(&cx) let glob_root = global_ptr);
+        let cache_obj = get_or_init_mod_cache(&mut cx, glob_root.handle());
+        rooted!(&in(&cx) let cache_root = cache_obj);
+        if let Ok(ckey) = CString::new(resolved_url.as_str()) {
+            rooted!(&in(&cx) let mut cached_val = UndefinedValue());
+            if JS_GetProperty(
+                &mut cx,
+                cache_root.handle(),
+                ckey.as_ptr(),
+                cached_val.handle_mut(),
+            ) && cached_val.get().is_object()
+            {
+                rooted!(&in(&cx) let cached_mod = cached_val.get().to_object());
+                return FinishLoadingImportedModule(
+                    raw_cx,
+                    referrer,
+                    module_request,
+                    payload,
+                    cached_mod.handle().into(),
+                    true,
+                );
+            }
+        }
+
+        let Some(dep_src) = resolve_module_source(&resolved_url) else {
+            let msg = format!("Failed loading module '{spec}' ({resolved_url})");
+            let jstr = JS_NewStringCopyN(&mut cx, msg.as_ptr() as *const c_char, msg.len());
+            rooted!(&in(&cx) let err_val = StringValue(&*jstr));
+            return FinishLoadingImportedModuleFailed(raw_cx, payload, err_val.handle().into());
+        };
+
+        let cname = CString::new(resolved_url.as_str()).unwrap_or_else(|_| c"module.js".to_owned());
+        let mod_type = GetModuleRequestType(raw_cx, module_request);
+        let compiled = if mod_type == ModuleType::JSON {
+            RawCompileJsonModule1(
+                raw_cx,
+                CompileOptionsWrapper::new(&cx, cname, 1).ptr,
+                &mut transform_str_to_source_text(&dep_src),
+            )
+        } else {
+            RawCompileModule1(
+                raw_cx,
+                CompileOptionsWrapper::new(&cx, cname, 1).ptr,
+                &mut transform_str_to_source_text(&dep_src),
+            )
+        };
+
+        if compiled.is_null() {
+            let msg = take_pending_exception(&mut cx);
+            let jstr = JS_NewStringCopyN(&mut cx, msg.as_ptr() as *const c_char, msg.len());
+            rooted!(&in(&cx) let err_val = StringValue(&*jstr));
+            return FinishLoadingImportedModuleFailed(raw_cx, payload, err_val.handle().into());
+        }
+
+        rooted!(&in(&cx) let dep_mod = compiled);
+        if let Ok(ckey) = CString::new(resolved_url.as_str()) {
+            rooted!(&in(&cx) let mval = ObjectValue(dep_mod.get()));
+            let _ = JS_SetProperty(&mut cx, cache_root.handle(), ckey.as_ptr(), mval.handle());
+        }
+        register_module_url(&mut cx, glob_root.handle(), dep_mod.handle(), &resolved_url);
+
+        if is_dynamic_import {
+            MOD_LOAD_STACK.with(|s| s.borrow_mut().push((false, None)));
+            rooted!(&in(&cx) let undef = UndefinedValue());
+            let started = LoadRequestedModules(
+                raw_cx,
+                dep_mod.handle().into(),
+                undef.handle().into(),
+                Some(mod_load_resolved_cb),
+                Some(mod_load_rejected_cb),
+            );
+            if !started {
+                let _ = MOD_LOAD_STACK.with(|s| s.borrow_mut().pop());
+                let msg = take_pending_exception(&mut cx);
+                let jstr = JS_NewStringCopyN(&mut cx, msg.as_ptr() as *const c_char, msg.len());
+                rooted!(&in(&cx) let err_val = StringValue(&*jstr));
+                return FinishLoadingImportedModuleFailed(raw_cx, payload, err_val.handle().into());
+            }
+            let (_, rej_msg) = MOD_LOAD_STACK
+                .with(|s| s.borrow_mut().pop().unwrap_or((false, None)));
+            if let Some(msg) = rej_msg {
+                let jstr = JS_NewStringCopyN(&mut cx, msg.as_ptr() as *const c_char, msg.len());
+                rooted!(&in(&cx) let err_val = StringValue(&*jstr));
+                return FinishLoadingImportedModuleFailed(raw_cx, payload, err_val.handle().into());
+            }
+        }
+
+        FinishLoadingImportedModule(
+            raw_cx,
+            referrer,
+            module_request,
+            payload,
+            dep_mod.handle().into(),
+            true,
+        )
+    }
+}
+
+unsafe extern "C" fn borgor_module_metadata_hook(
+    raw_cx: *mut RawJSContext,
+    module_record: mozjs::jsapi::JS::Handle<*mut JSObject>,
+    meta_object: mozjs::jsapi::JS::Handle<*mut JSObject>,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let global_ptr = unsafe { CurrentGlobalOrNull(raw_cx) };
+    unsafe {
+        let mut resolved = String::new();
+        if !global_ptr.is_null() && !module_record.get().is_null() {
+            rooted!(&in(&cx) let glob_root = global_ptr);
+            let map_obj = get_or_init_mod_url_map(&mut cx, glob_root.handle());
+            rooted!(&in(&cx) let map_root = map_obj);
+            rooted!(&in(&cx) let mod_val = ObjectValue(module_record.get()));
+            rooted!(&in(&cx) let mut url_val = UndefinedValue());
+            if GetWeakMapEntry(
+                &cx,
+                map_root.handle(),
+                mod_val.handle(),
+                url_val.handle_mut(),
+            ) && url_val.get().is_string()
+            {
+                resolved = js_value_to_string(&mut cx, url_val.handle());
+            }
+        }
+        if resolved.is_empty() {
+            resolved = with_active_state(|st| st.doc.base_url.clone()).unwrap_or_default();
+        }
+        let jstr = JS_NewStringCopyN(&mut cx, resolved.as_ptr() as *const c_char, resolved.len());
+        rooted!(&in(&cx) let url_val = StringValue(&*jstr));
+        rooted!(&in(&cx) let meta_root = meta_object.get());
+        JS_DefineProperty(
+            &mut cx,
+            meta_root.handle(),
+            c"url".as_ptr(),
+            url_val.handle(),
+            JSPROP_ENUMERATE as u32,
+        )
+    }
+}
+
+unsafe extern "C" fn borgor_rejection_tracker(
+    _raw_cx: *mut RawJSContext,
+    _muted_errors: bool,
+    _promise: mozjs::jsapi::JS::HandleObject,
+    state: PromiseRejectionHandlingState,
+    _data: *mut std::ffi::c_void,
+) {
+    if state == PromiseRejectionHandlingState::Unhandled {
+        with_active_state(|st| {
+            st.console_logs.push(ConsoleEntry {
+                level: ConsoleLevel::Warn,
+                message: "Unhandled promise rejection".to_string(),
+            });
+        });
     }
 }
 
@@ -1046,6 +1472,42 @@ unsafe extern "C" fn native_query_all(raw_cx: *mut RawJSContext, argc: u32, vp: 
     })
     .unwrap_or_default();
     unsafe { set_return_str(&mut cx, &args, &joined) };
+    true
+}
+
+unsafe extern "C" fn native_query_within(raw_cx: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let scope_id = unsafe { arg_i32(&args, 0) };
+    let sel = unsafe { arg_string(&mut cx, &args, 1) };
+    let joined = if scope_id >= 0 {
+        with_active_state(|st| {
+            st.doc
+                .query_selector_within(NodeId(scope_id as usize), &sel)
+                .into_iter()
+                .map(|id| id.0.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    unsafe { set_return_str(&mut cx, &args, &joined) };
+    true
+}
+
+unsafe extern "C" fn native_matches(raw_cx: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let id = unsafe { arg_i32(&args, 0) };
+    let sel = unsafe { arg_string(&mut cx, &args, 1) };
+    let ok = if id >= 0 {
+        with_active_state(|st| st.doc.matches_selector(NodeId(id as usize), &sel)).unwrap_or(false)
+    } else {
+        false
+    };
+    args.rval().set(BooleanValue(ok));
     true
 }
 
@@ -2017,7 +2479,56 @@ mod tests {
             js.pump_due_timers();
         }
 
-        // ES Module test
+        // ES Module test (import.meta.url + relative import + importmap + re-export)
+        let mod_doc = Document::parse_html(
+            r#"<html><head><script type="importmap">{"imports":{"@pkg/":"https://cdn.example.com/pkg/"}}</script></head><body><div id="host"></div></body></html>"#,
+            "https://example.com/app/index.html",
+        );
+        let mut js_mod = JsSession::new(&rt, mod_doc, false, 800.0, 600.0, "BorgorTest/1.0").unwrap();
+        js_mod
+            .evaluate_module(
+                r#"
+                import { greet } from "./lib.js";
+                import { helper } from "@pkg/util.js";
+                export const metaUrl = import.meta.url;
+                globalThis.__modOut = greet("Borgor") + "|" + helper() + "|" + metaUrl;
+                "#,
+                "https://example.com/app/main.js",
+                &|u| match u {
+                    "https://example.com/app/lib.js" => {
+                        Some(r#"export function greet(name) { return "Hi " + name; }"#.to_string())
+                    }
+                    "https://cdn.example.com/pkg/util.js" => {
+                        Some(r#"export function helper() { return "UtilOK"; }"#.to_string())
+                    }
+                    _ => None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            js_mod.evaluate("globalThis.__modOut", "mcheck.js").unwrap(),
+            "Hi Borgor|UtilOK|https://example.com/app/main.js"
+        );
+        assert_eq!(
+            js_mod
+                .evaluate(
+                    r#"
+                    const h = document.getElementById("host");
+                    const sr = h.attachShadow({ mode: "open" });
+                    const img = new Image(64, 32);
+                    performance.mark("a");
+                    performance.measure("m", "a");
+                    const ev = document.createEvent("Event");
+                    ev.initEvent("custom-ok", true, true);
+                    (sr instanceof ShadowRoot) + ":" + (img.width === 64) + ":" + (performance.timing.responseStart > 0) + ":" + ev.type
+                    "#,
+                    "webapi_check.js"
+                )
+                .unwrap(),
+            "true:true:true:custom-ok"
+        );
+        drop(js_mod);
+
         js.evaluate_module(
             r#"
             import { greet } from "./lib.js";
