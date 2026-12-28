@@ -1,0 +1,23 @@
+[package]
+name = "borgor-style"
+version = "0.3.0-dev"
+edition = "2024"
+
+[dependencies]
+app_units = "0.7.8"
+atomic_refcell = "0.1"
+borgor-dom = { path = "../borgor-dom" }
+cssparser = "0.38"
+euclid = "0.22"
+parking_lot = "0.12"
+selectors = "0.44.0"
+servo_arc = "0.7.0"
+smallvec = "1.0"
+stylo = "0.26.0"
+stylo_atoms = "0.26.0"
+stylo_dom = "0.26.0"
+stylo_taffy = { version = "0.3.0-beta.8", features = ["floats"] }
+style_traits = { version = "0.26.0", package = "stylo_traits", features = ["servo"] }
+taffy = "0.17.0"
+url = "2.5"
+web_atoms = "0.3.0"

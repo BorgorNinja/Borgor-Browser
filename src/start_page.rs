@@ -192,7 +192,7 @@ pub fn write_start_page(profile_dir: &Path, engine: SearchEngine) -> Result<Stri
       <div class="logo">B</div>
       <h1>Borgor Browser</h1>
     </div>
-    <div><span class="badge">Mozilla Gecko Engine · Rust Frontend</span></div>
+    <div><span class="badge">BorgorEngine · Stylo · WebRender · SpiderMonkey</span></div>
 
     <form class="search-form" id="searchForm">
       <input id="q" type="text" placeholder="Search {engine_name} or enter a web address..." autofocus />
@@ -230,10 +230,10 @@ pub fn write_start_page(profile_dir: &Path, engine: SearchEngine) -> Result<Stri
         <div class="tile-name">Rust</div>
         <div class="tile-host">rust-lang.org</div>
       </a>
-      <a class="tile" href="https://addons.mozilla.org/en-US/firefox/">
-        <div class="tile-icon">+</div>
-        <div class="tile-name">Firefox Add-ons</div>
-        <div class="tile-host">addons.mozilla.org</div>
+      <a class="tile" href="borgor://codecs">
+        <div class="tile-icon">M</div>
+        <div class="tile-name">Media Codecs</div>
+        <div class="tile-host">borgor://codecs</div>
       </a>
       <a class="tile" href="https://duckduckgo.com/">
         <div class="tile-icon">D</div>

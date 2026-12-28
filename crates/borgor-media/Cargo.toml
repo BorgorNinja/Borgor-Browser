@@ -1,0 +1,9 @@
+[package]
+name = "borgor-media"
+version = "0.3.0-dev"
+edition = "2024"
+
+[dependencies]
+gstreamer = { version = "0.25.4", features = ["v1_24"] }
+gstreamer-app = { version = "0.25.2", features = ["v1_24"] }
+gstreamer-video = { version = "0.25.4", features = ["v1_24"] }

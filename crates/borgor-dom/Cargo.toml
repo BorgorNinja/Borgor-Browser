@@ -1,0 +1,11 @@
+[package]
+name = "borgor-dom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+html5ever = "0.40"
+markup5ever = "0.40"
+serde = { version = "1", features = ["derive"] }
+url = "2"
