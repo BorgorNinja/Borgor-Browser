@@ -309,17 +309,6 @@ pub fn render_to_rgba(
                 LayoutBoxKind::Image { url, .. } => {
                     if let Some(img) = images.get(url) {
                         blit_rgba_scaled_masked(&mut pixmap, img, sx, sy, sw, sh, mask_ref);
-                    } else {
-                        fill_rounded_rect_masked(
-                            &mut pixmap,
-                            sx,
-                            sy,
-                            sw,
-                            sh,
-                            4.0,
-                            RgbaColor::from_rgba(60, 68, 84, 180),
-                            mask_ref,
-                        );
                     }
                 }
                 LayoutBoxKind::Svg { source } => {
@@ -1168,8 +1157,6 @@ fn push_layout_box_items(
                     key,
                     img_tint,
                 );
-            } else {
-                builder.push_rect(&common, bounds, ColorF::new(0.22, 0.25, 0.31, 0.7 * bx.opacity));
             }
         }
         LayoutBoxKind::Svg { source } => {

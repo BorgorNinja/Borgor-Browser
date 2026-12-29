@@ -1461,23 +1461,28 @@ fn load_html_document_into_tab(
             (sc.node_id, nonce)
         })
         .collect();
-    let mut script_urls: Vec<String> = scripts
-        .iter()
-        .filter_map(|sc| {
-            let src = sc.src.as_ref()?;
-            let nonce = script_nonces.get(&sc.node_id).and_then(|n| n.as_deref());
-            csp_allows_script_with_nonce(
+    let mut seen_scripts: HashSet<String> = HashSet::new();
+    let mut script_urls: Vec<String> = Vec::new();
+    for sc in &scripts {
+        let Some(src) = sc.src.as_ref() else {
+            continue;
+        };
+        let nonce = script_nonces.get(&sc.node_id).and_then(|n| n.as_deref());
+        if seen_scripts.insert(src.clone())
+            && csp_allows_script_with_nonce(
                 csp_scripts.as_deref(),
                 &resolved_url,
                 Some(src),
                 nonce,
                 false,
             )
-            .then(|| src.clone())
-        })
-        .take(64)
-        .collect();
-    let mut seen_scripts: HashSet<String> = script_urls.iter().cloned().collect();
+        {
+            script_urls.push(src.clone());
+            if script_urls.len() >= 256 {
+                break;
+            }
+        }
+    }
     for preload_u in module_preloads.into_iter().take(256) {
         if seen_scripts.insert(preload_u.clone())
             && csp_allows_script_with_nonce(
@@ -1589,7 +1594,7 @@ fn load_html_document_into_tab(
                         req_headers.push(("Origin".to_string(), po.ascii_serialization()));
                     }
                     let res = net_clone
-                        .request_with_options(method, &target_u, &req_headers, body)
+                        .request_with_bytes(method, &target_u, &req_headers, body)
                         .map_err(|e| e.to_string())?;
                     if let Some(ref po) = page_origin
                         && let Ok(fu) = Url::parse(&res.final_url)
@@ -1605,7 +1610,7 @@ fn load_html_document_into_tab(
                             ));
                         }
                     }
-                    Ok((res.status, res.final_url.clone(), res.headers.clone(), res.as_text()))
+                    Ok((res.status, res.final_url, res.headers, res.bytes))
                 });
                 if let Ok(mut st) = session.state().lock() {
                     st.set_data_dir(ctx.settings.data_dir.clone());
@@ -1658,11 +1663,13 @@ fn load_html_document_into_tab(
                                 false,
                             ) && let Some(code) = fetched_scripts.get(&src_url)
                             {
+                                session.set_current_script(Some(sc.node_id));
                                 if sc.is_module {
                                     let _ = session.evaluate_module(code, &src_url, &mod_resolver);
                                 } else {
                                     let _ = session.evaluate(code, &src_url);
                                 }
+                                session.set_current_script(None);
                             }
                         } else if !sc.inline_code.trim().is_empty()
                             && csp_allows_script_with_nonce(
@@ -1673,6 +1680,7 @@ fn load_html_document_into_tab(
                                 false,
                             )
                         {
+                            session.set_current_script(Some(sc.node_id));
                             if sc.is_module {
                                 let _ = session.evaluate_module(
                                     &sc.inline_code,
@@ -1682,6 +1690,7 @@ fn load_html_document_into_tab(
                             } else {
                                 let _ = session.evaluate(&sc.inline_code, &resolved_url);
                             }
+                            session.set_current_script(None);
                         }
                     }
                     for sc in deferred_scripts {
@@ -1696,11 +1705,13 @@ fn load_html_document_into_tab(
                             )
                             && let Some(code) = fetched_scripts.get(&src_url)
                         {
+                            session.set_current_script(Some(sc.node_id));
                             if sc.is_module {
                                 let _ = session.evaluate_module(code, &src_url, &mod_resolver);
                             } else {
                                 let _ = session.evaluate(code, &src_url);
                             }
+                            session.set_current_script(None);
                         }
                     }
                 }
@@ -1927,11 +1938,13 @@ fn execute_pending_dom_scripts(ctx: &mut EngineContext, idx: usize) {
                     true,
                 ) && let Some(code) = tab.fetched_scripts.get(&src_url)
                 {
+                    js.set_current_script(Some(sc.node_id));
                     let res = if sc.is_module {
                         js.evaluate_module(code, &src_url, &mod_resolver)
                     } else {
                         js.evaluate(code, &src_url)
                     };
+                    js.set_current_script(None);
                     res.is_ok()
                 } else {
                     false
@@ -1940,11 +1953,13 @@ fn execute_pending_dom_scripts(ctx: &mut EngineContext, idx: usize) {
             } else if !sc.inline_code.trim().is_empty()
                 && csp_allows_script_with_nonce(csp_scripts.as_deref(), &page_url, None, nonce, true)
             {
+                js.set_current_script(Some(sc.node_id));
                 if sc.is_module {
                     let _ = js.evaluate_module(&sc.inline_code, &page_url, &mod_resolver);
                 } else {
                     let _ = js.evaluate(&sc.inline_code, &page_url);
                 }
+                js.set_current_script(None);
             }
         }
         js.pump_due_timers();
@@ -2106,14 +2121,15 @@ fn relayout_tab(ctx: &mut EngineContext, idx: usize) {
     if let Some(ref js) = tab.js
         && let Ok(mut st) = js.state().lock()
     {
-        for bx in &layout.boxes {
+        st.layout_metrics.clear();
+        for (&nid, rect) in &layout.node_rects {
             st.layout_metrics.insert(
-                bx.node_id,
+                nid,
                 NodeLayoutMetric {
-                    x: bx.rect.x,
-                    y: bx.rect.y,
-                    width: bx.rect.width,
-                    height: bx.rect.height,
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
                 },
             );
         }

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use borgor_dom::{Document, NodeId, NodeKind};
 use borgor_style::{
-    LinearGradientSpec, ResolvedNodeStyle, ResolvedShadow, RgbaColor, StyledDocument,
-    TextAlignMode, TextTransformMode,
+    LinearGradientSpec, ResolvedNodeStyle, ResolvedPseudoStyle, ResolvedShadow, RgbaColor,
+    StyledDocument, TextAlignMode, TextTransformMode,
 };
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight,
@@ -13,6 +13,7 @@ use parley::{
 };
 use stylo_atoms::Atom as StyloAtom;
 use taffy::prelude::*;
+use taffy::ResolveOrZero;
 use taffy::style::Overflow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -152,6 +153,7 @@ pub struct LayoutDocument {
     pub boxes: Vec<LayoutBox>,
     pub text_runs: Vec<PositionedTextRun>,
     pub hit_regions: Vec<HitRegion>,
+    pub node_rects: HashMap<NodeId, LayoutRect>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -195,7 +197,437 @@ enum LayoutNodeContext {
         intrinsic_size: Option<(f32, f32)>,
         aspect_ratio: Option<f32>,
     },
+    Pseudo {
+        dom_id: NodeId,
+        is_before: bool,
+        link_href: Option<String>,
+    },
     InlineText(InlineParagraph),
+}
+
+struct CalcTaffyNode<NodeContext> {
+    style: taffy::Style,
+    context: Option<NodeContext>,
+    children: Vec<taffy::NodeId>,
+    unrounded_layout: taffy::Layout,
+    final_layout: taffy::Layout,
+    hoisted_children: Vec<taffy::NodeId>,
+    cache: taffy::Cache,
+    detailed_layout_info: taffy::DetailedLayoutInfo,
+}
+
+impl<NodeContext> CalcTaffyNode<NodeContext> {
+    fn new(style: taffy::Style, context: Option<NodeContext>, children: Vec<taffy::NodeId>) -> Self {
+        Self {
+            style,
+            context,
+            children,
+            unrounded_layout: taffy::Layout::new(),
+            final_layout: taffy::Layout::new(),
+            hoisted_children: Vec::new(),
+            cache: taffy::Cache::new(),
+            detailed_layout_info: taffy::DetailedLayoutInfo::None,
+        }
+    }
+}
+
+struct CalcTaffyTree<NodeContext> {
+    nodes: Vec<CalcTaffyNode<NodeContext>>,
+}
+
+impl<NodeContext> CalcTaffyTree<NodeContext> {
+    fn new() -> Self {
+        Self { nodes: Vec::new() }
+    }
+
+    fn new_leaf(&mut self, style: taffy::Style) -> Result<taffy::NodeId, ()> {
+        let id = taffy::NodeId::from(self.nodes.len());
+        self.nodes.push(CalcTaffyNode::new(style, None, Vec::new()));
+        Ok(id)
+    }
+
+    fn new_leaf_with_context(
+        &mut self,
+        style: taffy::Style,
+        context: NodeContext,
+    ) -> Result<taffy::NodeId, ()> {
+        let id = taffy::NodeId::from(self.nodes.len());
+        self.nodes.push(CalcTaffyNode::new(style, Some(context), Vec::new()));
+        Ok(id)
+    }
+
+    fn new_with_children(
+        &mut self,
+        style: taffy::Style,
+        children: &[taffy::NodeId],
+    ) -> Result<taffy::NodeId, ()> {
+        let id = taffy::NodeId::from(self.nodes.len());
+        self.nodes.push(CalcTaffyNode::new(style, None, children.to_vec()));
+        Ok(id)
+    }
+
+    fn set_node_context(
+        &mut self,
+        id: taffy::NodeId,
+        context: Option<NodeContext>,
+    ) -> Result<(), ()> {
+        let idx: usize = id.into();
+        if let Some(node) = self.nodes.get_mut(idx) {
+            node.context = context;
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn get_node_context(&self, id: taffy::NodeId) -> Option<&NodeContext> {
+        let idx: usize = id.into();
+        self.nodes.get(idx).and_then(|n| n.context.as_ref())
+    }
+
+    fn style(&self, id: taffy::NodeId) -> Result<&taffy::Style, ()> {
+        let idx: usize = id.into();
+        self.nodes.get(idx).map(|n| &n.style).ok_or(())
+    }
+
+    fn set_style(&mut self, id: taffy::NodeId, style: taffy::Style) -> Result<(), ()> {
+        let idx: usize = id.into();
+        if let Some(node) = self.nodes.get_mut(idx) {
+            node.style = style;
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn layout(&self, id: taffy::NodeId) -> Result<&taffy::Layout, ()> {
+        let idx: usize = id.into();
+        self.nodes.get(idx).map(|n| &n.final_layout).ok_or(())
+    }
+
+    fn children(&self, id: taffy::NodeId) -> Result<Vec<taffy::NodeId>, ()> {
+        let idx: usize = id.into();
+        self.nodes.get(idx).map(|n| n.children.clone()).ok_or(())
+    }
+
+    fn compute_layout_with_measure<MeasureFunction>(
+        &mut self,
+        root: taffy::NodeId,
+        available_space: Size<AvailableSpace>,
+        measure_function: MeasureFunction,
+    ) -> Result<(), ()>
+    where
+        MeasureFunction:
+            FnMut(taffy::LayoutInput, taffy::NodeId, Option<&mut NodeContext>, &taffy::Style) -> taffy::LayoutOutput,
+    {
+        let mut view = CalcTaffyView {
+            tree: self,
+            measure_function,
+        };
+        taffy::compute_root_layout(&mut view, root, available_space);
+        taffy::round_layout(&mut view, root);
+        Ok(())
+    }
+}
+
+struct CalcTaffyView<'t, NodeContext, MeasureFunction> {
+    tree: &'t mut CalcTaffyTree<NodeContext>,
+    measure_function: MeasureFunction,
+}
+
+impl<NodeContext, MeasureFunction> CalcTaffyView<'_, NodeContext, MeasureFunction>
+where
+    MeasureFunction:
+        FnMut(taffy::LayoutInput, taffy::NodeId, Option<&mut NodeContext>, &taffy::Style) -> taffy::LayoutOutput,
+{
+    fn compute_child_layout_inner(
+        &mut self,
+        node_id: taffy::NodeId,
+        inputs: taffy::LayoutInput,
+        block_ctx: Option<&mut taffy::BlockContext<'_>>,
+    ) -> taffy::LayoutOutput {
+        if inputs.run_mode == taffy::RunMode::PerformHiddenLayout {
+            self.tree.nodes[usize::from(node_id)].final_layout = taffy::Layout::with_order(0);
+            return taffy::compute_hidden_layout(self, node_id);
+        }
+
+        taffy::compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
+            let idx = usize::from(node_id);
+            let display_mode = tree.tree.nodes[idx].style.display;
+            let has_children = !tree.tree.nodes[idx].children.is_empty();
+
+            let mut output = match (display_mode, has_children) {
+                (taffy::Display::None, _) => taffy::compute_hidden_layout(tree, node_id),
+                (taffy::Display::Block, true) => {
+                    taffy::compute_block_layout(tree, node_id, inputs, block_ctx)
+                }
+                (taffy::Display::FlowRoot, true) => {
+                    taffy::compute_block_layout(tree, node_id, inputs, None)
+                }
+                (taffy::Display::Flex, true) => taffy::compute_flexbox_layout(tree, node_id, inputs),
+                (taffy::Display::Grid, true) => taffy::compute_grid_layout(tree, node_id, inputs),
+                (_, false) => {
+                    let node = &mut tree.tree.nodes[idx];
+                    (tree.measure_function)(inputs, node_id, node.context.as_mut(), &node.style)
+                }
+                #[allow(unreachable_patterns)]
+                (_, true) => taffy::compute_block_layout(tree, node_id, inputs, block_ctx),
+            };
+
+            if inputs.run_mode == taffy::RunMode::PerformLayout {
+                taffy::compute_oof_layout(tree, node_id, &mut output);
+            }
+
+            output
+        })
+    }
+}
+
+impl<NodeContext, MeasureFunction> taffy::TraversePartialTree
+    for CalcTaffyView<'_, NodeContext, MeasureFunction>
+where
+    MeasureFunction:
+        FnMut(taffy::LayoutInput, taffy::NodeId, Option<&mut NodeContext>, &taffy::Style) -> taffy::LayoutOutput,
+{
+    type ChildIter<'a>
+        = std::iter::Copied<std::slice::Iter<'a, taffy::NodeId>>
+    where
+        Self: 'a;
+
+    fn child_ids(&self, parent_node_id: taffy::NodeId) -> Self::ChildIter<'_> {
+        self.tree.nodes[usize::from(parent_node_id)]
+            .children
+            .iter()
+            .copied()
+    }
+
+    fn child_count(&self, parent_node_id: taffy::NodeId) -> usize {
+        self.tree.nodes[usize::from(parent_node_id)].children.len()
+    }
+
+    fn get_child_id(&self, parent_node_id: taffy::NodeId, child_index: usize) -> taffy::NodeId {
+        self.tree.nodes[usize::from(parent_node_id)].children[child_index]
+    }
+}
+
+impl<NodeContext, MeasureFunction> taffy::TraverseTree
+    for CalcTaffyView<'_, NodeContext, MeasureFunction>
+where
+    MeasureFunction:
+        FnMut(taffy::LayoutInput, taffy::NodeId, Option<&mut NodeContext>, &taffy::Style) -> taffy::LayoutOutput,
+{
+}
+
+impl<NodeContext, MeasureFunction> taffy::LayoutPartialTree
+    for CalcTaffyView<'_, NodeContext, MeasureFunction>
+where
+    MeasureFunction:
+        FnMut(taffy::LayoutInput, taffy::NodeId, Option<&mut NodeContext>, &taffy::Style) -> taffy::LayoutOutput,
+{
+    type CoreContainerStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
+    type CustomIdent = String;
+
+    fn get_core_container_style(&self, node_id: taffy::NodeId) -> Self::CoreContainerStyle<'_> {
+        &self.tree.nodes[usize::from(node_id)].style
+    }
+
+    fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
+        self.tree.nodes[usize::from(node_id)].unrounded_layout = *layout;
+    }
+
+    fn resolve_calc_value(&self, val: taffy::CalcHandle, basis: f32) -> f32 {
+        stylo_taffy::convert::resolve_calc_value(val, basis)
+    }
+
+    fn compute_child_layout(
+        &mut self,
+        node_id: taffy::NodeId,
+        inputs: taffy::LayoutInput,
+    ) -> taffy::LayoutOutput {
+        self.compute_child_layout_inner(node_id, inputs, None)
+    }
+}
+
+impl<NodeContext, MeasureFunction> taffy::LayoutContainingBlock
+    for CalcTaffyView<'_, NodeContext, MeasureFunction>
+where
+    MeasureFunction:
+        FnMut(taffy::LayoutInput, taffy::NodeId, Option<&mut NodeContext>, &taffy::Style) -> taffy::LayoutOutput,
+{
+    type OofItemStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
+
+    fn get_oof_item_style(&self, node_id: taffy::NodeId) -> Self::OofItemStyle<'_> {
+        &self.tree.nodes[usize::from(node_id)].style
+    }
+
+    fn clear_hoisted_children(&mut self, node_id: taffy::NodeId) {
+        self.tree.nodes[usize::from(node_id)]
+            .hoisted_children
+            .clear();
+    }
+
+    fn add_hoisted_children(&mut self, node_id: taffy::NodeId, hoisted: &[taffy::NodeId]) {
+        self.tree.nodes[usize::from(node_id)]
+            .hoisted_children
+            .extend_from_slice(hoisted);
+    }
+
+    fn get_detailed_layout_info(&self, node_id: taffy::NodeId) -> &taffy::DetailedLayoutInfo {
+        &self.tree.nodes[usize::from(node_id)].detailed_layout_info
+    }
+}
+
+impl<NodeContext, MeasureFunction> taffy::CacheTree
+    for CalcTaffyView<'_, NodeContext, MeasureFunction>
+where
+    MeasureFunction:
+        FnMut(taffy::LayoutInput, taffy::NodeId, Option<&mut NodeContext>, &taffy::Style) -> taffy::LayoutOutput,
+{
+    fn cache_get(&self, node_id: taffy::NodeId, input: &taffy::LayoutInput) -> Option<taffy::LayoutOutput> {
+        self.tree.nodes[usize::from(node_id)].cache.get(input)
+    }
+
+    fn cache_store(
+        &mut self,
+        node_id: taffy::NodeId,
+        input: &taffy::LayoutInput,
+        layout_output: taffy::LayoutOutput,
+    ) {
+        self.tree.nodes[usize::from(node_id)]
+            .cache
+            .store(input, layout_output);
+    }
+
+    fn cache_clear(&mut self, node_id: taffy::NodeId) {
+        self.tree.nodes[usize::from(node_id)].cache.clear();
+    }
+}
+
+impl<NodeContext, MeasureFunction> taffy::LayoutBlockContainer
+    for CalcTaffyView<'_, NodeContext, MeasureFunction>
+where
+    MeasureFunction:
+        FnMut(taffy::LayoutInput, taffy::NodeId, Option<&mut NodeContext>, &taffy::Style) -> taffy::LayoutOutput,
+{
+    type BlockContainerStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
+    type BlockItemStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
+
+    fn get_block_container_style(&self, node_id: taffy::NodeId) -> Self::BlockContainerStyle<'_> {
+        &self.tree.nodes[usize::from(node_id)].style
+    }
+
+    fn get_block_child_style(&self, child_node_id: taffy::NodeId) -> Self::BlockItemStyle<'_> {
+        &self.tree.nodes[usize::from(child_node_id)].style
+    }
+
+    fn compute_block_child_layout(
+        &mut self,
+        node_id: taffy::NodeId,
+        inputs: taffy::LayoutInput,
+        block_ctx: Option<&mut taffy::BlockContext<'_>>,
+    ) -> taffy::LayoutOutput {
+        self.compute_child_layout_inner(node_id, inputs, block_ctx)
+    }
+}
+
+impl<NodeContext, MeasureFunction> taffy::LayoutFlexboxContainer
+    for CalcTaffyView<'_, NodeContext, MeasureFunction>
+where
+    MeasureFunction:
+        FnMut(taffy::LayoutInput, taffy::NodeId, Option<&mut NodeContext>, &taffy::Style) -> taffy::LayoutOutput,
+{
+    type FlexboxContainerStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
+    type FlexboxItemStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
+
+    fn get_flexbox_container_style(
+        &self,
+        node_id: taffy::NodeId,
+    ) -> Self::FlexboxContainerStyle<'_> {
+        &self.tree.nodes[usize::from(node_id)].style
+    }
+
+    fn get_flexbox_child_style(&self, child_node_id: taffy::NodeId) -> Self::FlexboxItemStyle<'_> {
+        &self.tree.nodes[usize::from(child_node_id)].style
+    }
+}
+
+impl<NodeContext, MeasureFunction> taffy::LayoutGridContainer
+    for CalcTaffyView<'_, NodeContext, MeasureFunction>
+where
+    MeasureFunction:
+        FnMut(taffy::LayoutInput, taffy::NodeId, Option<&mut NodeContext>, &taffy::Style) -> taffy::LayoutOutput,
+{
+    type GridContainerStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
+    type GridItemStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
+
+    fn get_grid_container_style(&self, node_id: taffy::NodeId) -> Self::GridContainerStyle<'_> {
+        &self.tree.nodes[usize::from(node_id)].style
+    }
+
+    fn get_grid_child_style(&self, child_node_id: taffy::NodeId) -> Self::GridItemStyle<'_> {
+        &self.tree.nodes[usize::from(child_node_id)].style
+    }
+
+    fn set_detailed_grid_info(
+        &mut self,
+        node_id: taffy::NodeId,
+        detailed_grid_info: taffy::DetailedGridInfo,
+    ) {
+        self.tree.nodes[usize::from(node_id)].detailed_layout_info =
+            taffy::DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
+    }
+}
+
+impl<NodeContext, MeasureFunction> taffy::RoundTree
+    for CalcTaffyView<'_, NodeContext, MeasureFunction>
+where
+    MeasureFunction:
+        FnMut(taffy::LayoutInput, taffy::NodeId, Option<&mut NodeContext>, &taffy::Style) -> taffy::LayoutOutput,
+{
+    fn get_unrounded_layout(&self, node: taffy::NodeId) -> taffy::Layout {
+        self.tree.nodes[usize::from(node)].unrounded_layout
+    }
+
+    fn set_final_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
+        self.tree.nodes[usize::from(node_id)].final_layout = *layout;
+    }
+
+    fn is_out_of_flow(&self, node_id: taffy::NodeId) -> bool {
+        let node = &self.tree.nodes[usize::from(node_id)];
+        node.style.position.is_out_of_flow() && node.style.display != taffy::Display::None
+    }
+
+    fn hoisted_child_count(&self, node_id: taffy::NodeId) -> usize {
+        self.tree.nodes[usize::from(node_id)].hoisted_children.len()
+    }
+
+    fn get_hoisted_child_id(&self, node_id: taffy::NodeId, index: usize) -> taffy::NodeId {
+        self.tree.nodes[usize::from(node_id)].hoisted_children[index]
+    }
 }
 
 pub struct LayoutEngine {
@@ -231,7 +663,7 @@ impl LayoutEngine {
     ) -> LayoutDocument {
         let vw = viewport_w.max(64.0);
         let vh = viewport_h.max(64.0);
-        let mut taffy: TaffyTree<LayoutNodeContext> = TaffyTree::new();
+        let mut taffy: CalcTaffyTree<LayoutNodeContext> = CalcTaffyTree::new();
 
         let root_el = find_root_element(doc);
         let taffy_root = if let Some(root_id) = root_el {
@@ -260,7 +692,7 @@ impl LayoutEngine {
                 taffy::compute_leaf_layout(
                     inputs,
                     style,
-                    |_, _| 0.0,
+                    stylo_taffy::convert::resolve_calc_value,
                     |known_dimensions, available_space| {
                         measure_leaf(
                             known_dimensions,
@@ -284,6 +716,7 @@ impl LayoutEngine {
             boxes: Vec::new(),
             text_runs: Vec::new(),
             hit_regions: Vec::new(),
+            node_rects: HashMap::new(),
         };
         let mut font_map: HashMap<(u64, u32), usize> = HashMap::new();
 
@@ -510,7 +943,7 @@ fn build_taffy_element(
     media_sizes: &HashMap<String, (f32, f32)>,
     el_id: NodeId,
     inherited_href: Option<&str>,
-    taffy: &mut TaffyTree<LayoutNodeContext>,
+    taffy: &mut CalcTaffyTree<LayoutNodeContext>,
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> Option<taffy::NodeId> {
@@ -581,7 +1014,7 @@ fn build_taffy_element(
 
     let flush_inline_to_row = |buf: &mut InlineAccumulator,
                                row_items: &mut Vec<taffy::NodeId>,
-                               taffy: &mut TaffyTree<LayoutNodeContext>,
+                               taffy: &mut CalcTaffyTree<LayoutNodeContext>,
                                trim_blank: bool| {
         if let Some(para) = buf.take_paragraph() {
             if trim_blank && para.text.trim().is_empty() {
@@ -601,7 +1034,7 @@ fn build_taffy_element(
     let flush_inline_row = |buf: &mut InlineAccumulator,
                             row_items: &mut Vec<taffy::NodeId>,
                             blocks: &mut Vec<(taffy::NodeId, taffy::Float, taffy::Clear)>,
-                            taffy: &mut TaffyTree<LayoutNodeContext>| {
+                            taffy: &mut CalcTaffyTree<LayoutNodeContext>| {
         if row_items.is_empty() {
             if let Some(para) = buf.take_paragraph() {
                 let pstyle = taffy::Style {
@@ -633,6 +1066,55 @@ fn build_taffy_element(
             }
         }
     };
+
+    let push_pseudo = |pseudo: &ResolvedPseudoStyle,
+                       is_before: bool,
+                       buf: &mut InlineAccumulator,
+                       row_items: &mut Vec<taffy::NodeId>,
+                       blocks: &mut Vec<(taffy::NodeId, taffy::Float, taffy::Clear)>,
+                       taffy: &mut CalcTaffyTree<LayoutNodeContext>| {
+        if pseudo.style.is_display_none() || pseudo.style.is_visually_clipped() {
+            return;
+        }
+        let is_plain_inline_text = !is_flex_or_grid
+            && pseudo.style.float_side() == taffy::Float::None
+            && pseudo.style.is_inline()
+            && !pseudo.style.is_inline_block()
+            && pseudo.style.taffy.position == taffy::Position::Relative
+            && !pseudo_needs_box(pseudo);
+        if is_plain_inline_text {
+            push_pseudo_inline_text(pseudo, el_id, link_href.as_deref(), buf);
+        } else if !is_flex_or_grid
+            && pseudo.style.float_side() == taffy::Float::None
+            && (pseudo.style.is_inline_block() || pseudo.style.is_inline())
+            && pseudo.style.taffy.position == taffy::Position::Relative
+        {
+            flush_inline_to_row(buf, row_items, taffy, true);
+            if let Some(pid) =
+                build_pseudo_taffy_node(pseudo, el_id, is_before, link_href.clone(), taffy)
+            {
+                row_items.push(pid);
+            }
+        } else {
+            flush_inline_row(buf, row_items, blocks, taffy);
+            if let Some(pid) =
+                build_pseudo_taffy_node(pseudo, el_id, is_before, link_href.clone(), taffy)
+            {
+                blocks.push((pid, pseudo.style.float_side(), pseudo.style.clear_side()));
+            }
+        }
+    };
+
+    if let Some(before) = style_ref.before.as_deref() {
+        push_pseudo(
+            before,
+            true,
+            &mut inline_buf,
+            &mut inline_row_items,
+            &mut built_blocks,
+            taffy,
+        );
+    }
 
     let raw_children = collect_effective_children(doc, styled, el_id);
     for (child_id, effective_parent_style) in raw_children {
@@ -694,6 +1176,7 @@ fn build_taffy_element(
                     && cstyle.float_side() == taffy::Float::None
                     && cstyle.is_inline()
                     && !cstyle.is_inline_block()
+                    && !has_box_pseudo(cstyle)
                     && !is_replaced_or_form(doc, child_id, cel.tag_name.as_str())
                     && !has_non_inline_descendant(doc, styled, child_id);
 
@@ -741,6 +1224,16 @@ fn build_taffy_element(
             _ => {}
         }
     }
+    if let Some(after) = style_ref.after.as_deref() {
+        push_pseudo(
+            after,
+            false,
+            &mut inline_buf,
+            &mut inline_row_items,
+            &mut built_blocks,
+            taffy,
+        );
+    }
     flush_inline_row(&mut inline_buf, &mut inline_row_items, &mut built_blocks, taffy);
 
     let child_nodes = if !is_flex_or_grid
@@ -773,7 +1266,7 @@ fn build_taffy_table(
     _style_ref: &ResolvedNodeStyle,
     mut taffy_style: taffy::Style<String>,
     link_href: Option<String>,
-    taffy: &mut TaffyTree<LayoutNodeContext>,
+    taffy: &mut CalcTaffyTree<LayoutNodeContext>,
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> Option<taffy::NodeId> {
@@ -969,7 +1462,7 @@ fn build_taffy_table(
 
 fn wrap_float_blocks(
     blocks: Vec<(taffy::NodeId, taffy::Float, taffy::Clear)>,
-    taffy: &mut TaffyTree<LayoutNodeContext>,
+    taffy: &mut CalcTaffyTree<LayoutNodeContext>,
 ) -> Vec<taffy::NodeId> {
     let mut out = Vec::new();
     let mut left_floats: Vec<taffy::NodeId> = Vec::new();
@@ -980,7 +1473,7 @@ fn wrap_float_blocks(
                        right: &mut Vec<taffy::NodeId>,
                        flow: &mut Vec<taffy::NodeId>,
                        out: &mut Vec<taffy::NodeId>,
-                       taffy: &mut TaffyTree<LayoutNodeContext>| {
+                       taffy: &mut CalcTaffyTree<LayoutNodeContext>| {
         if left.is_empty() && right.is_empty() {
             out.append(flow);
             return;
@@ -1150,6 +1643,113 @@ fn has_non_inline_descendant(doc: &Document, styled: &StyledDocument, node_id: N
     false
 }
 
+fn pseudo_needs_box(pseudo: &ResolvedPseudoStyle) -> bool {
+    !pseudo.style.is_inline()
+        || pseudo.style.is_inline_block()
+        || pseudo.style.taffy.position == taffy::Position::Absolute
+        || !pseudo.style.background_color().is_transparent()
+        || pseudo.style.background_linear_gradient().is_some()
+        || pseudo.style.background_image_url().is_some()
+        || pseudo.style.border_widths().iter().any(|&w| w > 0.0)
+        || pseudo.content_text.is_empty()
+}
+
+fn has_box_pseudo(style: &ResolvedNodeStyle) -> bool {
+    [style.before.as_deref(), style.after.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(pseudo_needs_box)
+}
+
+fn push_pseudo_inline_text(
+    pseudo: &ResolvedPseudoStyle,
+    owner_id: NodeId,
+    href: Option<&str>,
+    buf: &mut InlineAccumulator,
+) {
+    if pseudo.style.is_display_none()
+        || pseudo.style.visibility_hidden()
+        || pseudo.style.font_size_raw_px() <= 0.5
+        || pseudo.style.is_visually_clipped()
+        || pseudo.content_text.is_empty()
+    {
+        return;
+    }
+    let processed = process_text_for_style(&pseudo.content_text, &pseudo.style);
+    if processed.is_empty() {
+        return;
+    }
+    let has_left_gap = pseudo.style.taffy.margin.left.resolve_or_zero(
+        None,
+        stylo_taffy::convert::resolve_calc_value,
+    ) > 1.0;
+    let has_right_gap = pseudo.style.taffy.margin.right.resolve_or_zero(
+        None,
+        stylo_taffy::convert::resolve_calc_value,
+    ) > 1.0;
+    if has_left_gap || has_right_gap {
+        let mut spaced = String::with_capacity(processed.len() + 2);
+        if has_left_gap && !processed.starts_with(' ') {
+            spaced.push(' ');
+        }
+        spaced.push_str(&processed);
+        if has_right_gap && !processed.ends_with(' ') {
+            spaced.push(' ');
+        }
+        buf.push_text(&spaced, owner_id, &pseudo.style, href);
+    } else {
+        buf.push_text(&processed, owner_id, &pseudo.style, href);
+    }
+}
+
+fn build_pseudo_taffy_node(
+    pseudo: &ResolvedPseudoStyle,
+    dom_id: NodeId,
+    is_before: bool,
+    link_href: Option<String>,
+    taffy: &mut CalcTaffyTree<LayoutNodeContext>,
+) -> Option<taffy::NodeId> {
+    let taffy_style = atom_style_to_taffy_style(&pseudo.style.taffy);
+    let mut children = Vec::new();
+    if !pseudo.content_text.is_empty()
+        && !pseudo.style.visibility_hidden()
+        && pseudo.style.font_size_raw_px() > 0.5
+        && !pseudo.style.is_visually_clipped()
+    {
+        let processed = process_text_for_style(&pseudo.content_text, &pseudo.style);
+        if !processed.is_empty() {
+            let mut single = InlineAccumulator::new(&pseudo.style);
+            single.push_text(&processed, dom_id, &pseudo.style, link_href.as_deref());
+            if let Some(para) = single.take_paragraph()
+                && let Ok(leaf) = taffy.new_leaf_with_context(
+                    taffy::Style {
+                        display: taffy::Display::Block,
+                        ..Default::default()
+                    },
+                    LayoutNodeContext::InlineText(para),
+                )
+            {
+                children.push(leaf);
+            }
+        }
+    }
+    let ctx = LayoutNodeContext::Pseudo {
+        dom_id,
+        is_before,
+        link_href,
+    };
+    if children.is_empty() {
+        taffy.new_leaf_with_context(taffy_style, ctx).ok()
+    } else {
+        taffy
+            .new_with_children(taffy_style, &children)
+            .ok()
+            .inspect(|&nid| {
+                let _ = taffy.set_node_context(nid, Some(ctx));
+            })
+    }
+}
+
 fn collect_inline_element_spans(
     doc: &Document,
     styled: &StyledDocument,
@@ -1173,6 +1773,9 @@ fn collect_inline_element_spans(
         return;
     }
     let href = resolve_element_href(doc, el_id, inherited_href);
+    if let Some(before) = style_ref.before.as_deref() {
+        push_pseudo_inline_text(before, el_id, href.as_deref(), buf);
+    }
     for &cid in &doc.node(el_id).children {
         match &doc.node(cid).kind {
             NodeKind::Text(raw) => {
@@ -1190,6 +1793,9 @@ fn collect_inline_element_spans(
             }
             _ => {}
         }
+    }
+    if let Some(after) = style_ref.after.as_deref() {
+        push_pseudo_inline_text(after, el_id, href.as_deref(), buf);
     }
 }
 
@@ -1215,7 +1821,7 @@ fn build_replaced_taffy_node(
     el_id: NodeId,
     style_ref: &ResolvedNodeStyle,
     link_href: Option<String>,
-    taffy: &mut TaffyTree<LayoutNodeContext>,
+    taffy: &mut CalcTaffyTree<LayoutNodeContext>,
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> taffy::NodeId {
@@ -1237,17 +1843,22 @@ fn build_replaced_taffy_node(
             (LayoutBoxKind::HorizontalRule, Some((100.0, 2.0)), None)
         }
         "img" => {
-            let resolved = el
-                .get_attr("src")
-                .and_then(|s| {
-                    url::Url::parse(&doc.effective_base_url())
-                        .ok()
-                        .and_then(|b| b.join(s.trim()).ok())
-                        .map(|u| u.to_string())
-                })
-                .unwrap_or_else(|| el.get_attr("src").unwrap_or("").to_string());
+            let raw_src = el.get_attr("src").map(str::trim).unwrap_or("");
+            let resolved = if raw_src.is_empty() {
+                String::new()
+            } else {
+                url::Url::parse(&doc.effective_base_url())
+                    .ok()
+                    .and_then(|b| b.join(raw_src).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| raw_src.to_string())
+            };
             let alt = el.get_attr("alt").unwrap_or("").to_string();
-            let fetched_dim = media_sizes.get(&resolved).copied();
+            let fetched_dim = if resolved.is_empty() {
+                None
+            } else {
+                media_sizes.get(&resolved).copied()
+            };
             let attr_w = parse_dim_attr("width");
             let attr_h = parse_dim_attr("height");
             let (iw, ih) = match (attr_w, attr_h, fetched_dim) {
@@ -1257,6 +1868,7 @@ fn build_replaced_taffy_node(
                 (None, None, Some((fw, fh))) => (fw, fh),
                 (Some(w), None, None) | (Some(w), None, Some(_)) => (w, (w * 0.75).max(24.0)),
                 (None, Some(h), None) | (None, Some(h), Some(_)) => ((h * 1.33).max(24.0), h),
+                (None, None, None) if resolved.is_empty() => (0.0, 0.0),
                 (None, None, None) => (140.0, 48.0),
             };
             let ar = if ih > 0.0 { Some(iw / ih) } else { None };
@@ -1680,7 +2292,7 @@ fn measure_leaf(
         return taffy::geometry::Size { width: w, height: h };
     }
     match node_context {
-        None => taffy::geometry::Size::ZERO,
+        None | Some(LayoutNodeContext::Pseudo { .. }) => taffy::geometry::Size::ZERO,
         Some(LayoutNodeContext::Element {
             intrinsic_size,
             aspect_ratio,
@@ -1719,6 +2331,25 @@ fn measure_leaf(
     }
 }
 
+fn style_for_ctx<'a>(
+    styled: &'a StyledDocument,
+    ctx: &LayoutNodeContext,
+) -> Option<&'a ResolvedNodeStyle> {
+    match ctx {
+        LayoutNodeContext::Element { dom_id, .. } => styled.get(*dom_id),
+        LayoutNodeContext::Pseudo {
+            dom_id, is_before, ..
+        } => styled.get(*dom_id).and_then(|s| {
+            if *is_before {
+                s.before.as_deref().map(|p| &p.style)
+            } else {
+                s.after.as_deref().map(|p| &p.style)
+            }
+        }),
+        LayoutNodeContext::InlineText(_) => None,
+    }
+}
+
 fn resolve_asset_url(doc: &Document, raw: &str) -> String {
     url::Url::parse(&doc.effective_base_url())
         .ok()
@@ -1738,7 +2369,7 @@ fn intersect_rect(a: LayoutRect, b: LayoutRect) -> LayoutRect {
 #[allow(clippy::too_many_arguments)]
 fn collect_layout_results(
     doc: &Document,
-    taffy: &TaffyTree<LayoutNodeContext>,
+    taffy: &CalcTaffyTree<LayoutNodeContext>,
     taffy_id: taffy::NodeId,
     origin_x: f32,
     origin_y: f32,
@@ -1763,10 +2394,46 @@ fn collect_layout_results(
     let mut self_overflow_hidden = false;
     let mut effective_z = parent_z;
 
-    if let Some(LayoutNodeContext::Element { dom_id, .. }) = taffy.get_node_context(taffy_id)
-        && let Some(nstyle) = styled.get(*dom_id)
+    let mut effective_clip = clip_rect;
+    if let Some(ctx) = taffy.get_node_context(taffy_id)
+        && let Some(nstyle) = style_for_ctx(styled, ctx)
     {
-        is_fixed |= nstyle.is_fixed();
+        let own_fixed = nstyle.is_fixed();
+        if own_fixed {
+            let inset = &nstyle.taffy.inset;
+            let resolve_inset_x = |lpa: taffy::LengthPercentageAuto| -> Option<f32> {
+                if lpa.is_auto() {
+                    None
+                } else {
+                    Some(lpa.resolve_or_zero(
+                        Some(out.viewport_width),
+                        stylo_taffy::convert::resolve_calc_value,
+                    ))
+                }
+            };
+            let resolve_inset_y = |lpa: taffy::LengthPercentageAuto| -> Option<f32> {
+                if lpa.is_auto() {
+                    None
+                } else {
+                    Some(lpa.resolve_or_zero(
+                        Some(out.viewport_height),
+                        stylo_taffy::convert::resolve_calc_value,
+                    ))
+                }
+            };
+            if let Some(lx) = resolve_inset_x(inset.left) {
+                abs_x = lx;
+            } else if let Some(rx) = resolve_inset_x(inset.right) {
+                abs_x = out.viewport_width - rx - layout.size.width;
+            }
+            if let Some(ty) = resolve_inset_y(inset.top) {
+                abs_y = ty;
+            } else if let Some(by) = resolve_inset_y(inset.bottom) {
+                abs_y = out.viewport_height - by - layout.size.height;
+            }
+            effective_clip = None;
+        }
+        is_fixed |= own_fixed;
         is_hidden = nstyle.visibility_hidden();
         self_overflow_hidden = nstyle.overflow_hidden();
         let own_z = nstyle.z_index();
@@ -1779,19 +2446,89 @@ fn collect_layout_results(
     }
 
     let rect = LayoutRect::new(abs_x, abs_y, layout.size.width, layout.size.height);
+    if let Some(LayoutNodeContext::Element { dom_id, .. }) = taffy.get_node_context(taffy_id) {
+        out.node_rects.insert(*dom_id, rect);
+    }
     let next_clip = if self_overflow_hidden {
-        Some(match clip_rect {
+        Some(match effective_clip {
             Some(prev) => intersect_rect(prev, rect),
             None => rect,
         })
     } else {
-        clip_rect
+        effective_clip
     };
 
     if !is_hidden
         && let Some(ctx) = taffy.get_node_context(taffy_id)
     {
         match ctx {
+            LayoutNodeContext::Pseudo {
+                dom_id,
+                link_href,
+                ..
+            } => {
+                if let Some(nstyle) = style_for_ctx(styled, ctx) {
+                    let bw = nstyle.border_widths();
+                    let pad = [
+                        layout.padding.top,
+                        layout.padding.right,
+                        layout.padding.bottom,
+                        layout.padding.left,
+                    ];
+                    let content_rect = LayoutRect::new(
+                        abs_x + bw[3] + pad[3],
+                        abs_y + bw[0] + pad[0],
+                        (layout.size.width - bw[3] - bw[1] - pad[3] - pad[1]).max(0.0),
+                        (layout.size.height - bw[0] - bw[2] - pad[0] - pad[2]).max(0.0),
+                    );
+                    let mask_url = nstyle
+                        .mask_image_url()
+                        .map(|raw| resolve_asset_url(doc, &raw));
+                    let clip_text = nstyle.is_background_clip_text();
+                    let bg_image_url = nstyle
+                        .background_image_url()
+                        .map(|raw| resolve_asset_url(doc, &raw))
+                        .or_else(|| mask_url.clone());
+                    let suppress_solid_bg = clip_text || mask_url.is_some();
+                    let has_visual = !nstyle.background_color().is_transparent()
+                        || nstyle.background_linear_gradient().is_some()
+                        || bg_image_url.is_some()
+                        || bw.iter().any(|&w| w > 0.0)
+                        || !nstyle.box_shadows().is_empty();
+                    if has_visual {
+                        let box_order = *next_order;
+                        *next_order += 1;
+                        out.boxes.push(LayoutBox {
+                            node_id: *dom_id,
+                            rect,
+                            content_rect,
+                            border: bw,
+                            border_colors: nstyle.border_colors(),
+                            border_radii: nstyle.border_radii(layout.size.width, layout.size.height),
+                            background: if suppress_solid_bg {
+                                RgbaColor::TRANSPARENT
+                            } else {
+                                nstyle.background_color()
+                            },
+                            background_gradient: if suppress_solid_bg {
+                                None
+                            } else {
+                                nstyle.background_linear_gradient()
+                            },
+                            background_image_url: bg_image_url,
+                            box_shadows: nstyle.box_shadows(),
+                            opacity: nstyle.opacity(),
+                            overflow_hidden: nstyle.overflow_hidden(),
+                            clip_rect: effective_clip,
+                            is_fixed,
+                            z_index: effective_z,
+                            paint_order: box_order,
+                            link_href: link_href.clone(),
+                            kind: LayoutBoxKind::Container,
+                        });
+                    }
+                }
+            }
             LayoutNodeContext::Element {
                 dom_id,
                 kind,
@@ -1858,7 +2595,7 @@ fn collect_layout_results(
                         box_shadows: nstyle.box_shadows(),
                         opacity: nstyle.opacity(),
                         overflow_hidden: nstyle.overflow_hidden(),
-                        clip_rect,
+                        clip_rect: effective_clip,
                         is_fixed,
                         z_index: effective_z,
                         paint_order: box_order,
@@ -2315,5 +3052,59 @@ mod tests {
         );
         assert!(selected.contains("Click Here"), "selected={selected:?}");
         assert!(!rects.is_empty());
+    }
+
+    #[test]
+    fn lays_out_before_aspect_ratio_and_after_content() {
+        let html = r#"<!doctype html>
+        <html>
+          <head>
+            <style>
+              #thumb { display: block; position: relative; width: 500px; }
+              #thumb::before { display: block; content: ""; padding-top: 56.11%; }
+              #inner { position: absolute; top: 0; right: 0; bottom: 0; left: 0; }
+              #lazy { visibility: hidden; width: 100%; height: 100%; min-width: 1px; min-height: 1px; }
+              .meta::after { content: "•"; margin: 0 4px; }
+            </style>
+          </head>
+          <body>
+            <div id="thumb"><a id="inner" href="/watch"><img id="lazy" /></a></div>
+            <div><span class="meta">2.7M</span><span>5y ago</span></div>
+          </body>
+        </html>"#;
+
+        let doc = Document::parse_html(html, "https://example.com");
+        let (inline_css, _) = doc.collect_stylesheets();
+        let css_refs: Vec<&str> = inline_css.iter().map(String::as_str).collect();
+        let styled = StyledDocument::compute(&doc, &css_refs, &StyleConfig::default());
+        let layout = LayoutDocument::build(&doc, &styled, &HashMap::new(), 1280.0, 800.0);
+
+        let thumb_id = doc.get_element_by_id("thumb").unwrap();
+        let inner_id = doc.get_element_by_id("inner").unwrap();
+        let lazy_id = doc.get_element_by_id("lazy").unwrap();
+        let thumb_box = layout.boxes.iter().find(|b| b.node_id == thumb_id).unwrap();
+        let inner_box = layout.boxes.iter().find(|b| b.node_id == inner_id).unwrap();
+
+        assert!(
+            (thumb_box.rect.width - 500.0).abs() < 1.0 && (thumb_box.rect.height - 280.55).abs() < 2.0,
+            "thumb rect={:?}",
+            thumb_box.rect
+        );
+        assert!(
+            (inner_box.rect.width - 500.0).abs() < 1.0 && (inner_box.rect.height - 280.55).abs() < 2.0,
+            "inner rect={:?}",
+            inner_box.rect
+        );
+        assert!(
+            layout.boxes.iter().all(|b| b.node_id != lazy_id),
+            "visibility:hidden img must not paint a LayoutBox"
+        );
+        let lazy_rect = layout.node_rects.get(&lazy_id).expect("visibility:hidden img must still record layout rect");
+        assert!(
+            lazy_rect.width >= 1.0 && lazy_rect.height >= 1.0,
+            "lazy_rect={lazy_rect:?}"
+        );
+        let all_text: String = layout.text_runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(all_text.contains('•'), "expected ::after bullet in {all_text:?}");
     }
 }

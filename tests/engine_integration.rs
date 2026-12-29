@@ -149,7 +149,10 @@ fn engine_end_to_end_http_js_find_zoom_codecs_and_rgba() {
         },
         Duration::from_secs(10),
     );
-    assert!(title.contains("BorgorEngine"), "unexpected UA title: {title}");
+    assert!(
+        title.contains("Gecko/") && title.contains("Firefox/"),
+        "unexpected UA title: {title}"
+    );
     assert!(
         page_snap
             .dom_summary

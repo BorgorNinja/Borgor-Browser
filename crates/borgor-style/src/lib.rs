@@ -308,10 +308,18 @@ pub struct FontFaceSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct ResolvedPseudoStyle {
+    pub style: ResolvedNodeStyle,
+    pub content_text: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ResolvedNodeStyle {
     pub node_id: NodeId,
     pub computed: Arc<ComputedValues>,
     pub taffy: taffy::Style<StyloAtom>,
+    pub before: Option<Box<ResolvedPseudoStyle>>,
+    pub after: Option<Box<ResolvedPseudoStyle>>,
 }
 
 impl ResolvedNodeStyle {
@@ -1185,10 +1193,20 @@ fn resolve_subtree<'a>(
         }
     }
     let taffy = stylo_taffy::to_taffy_style(&computed);
+    let before = resolved
+        .pseudos
+        .get(&PseudoElement::Before)
+        .and_then(|pc| extract_pseudo_style(element.id(), pc));
+    let after = resolved
+        .pseudos
+        .get(&PseudoElement::After)
+        .and_then(|pc| extract_pseudo_style(element.id(), pc));
     out[element.id().0] = Some(ResolvedNodeStyle {
         node_id: element.id(),
         computed: computed.clone(),
         taffy,
+        before,
+        after,
     });
 
     {
@@ -1221,6 +1239,37 @@ fn resolve_subtree<'a>(
             );
         }
     }
+}
+
+fn extract_pseudo_style(
+    node_id: NodeId,
+    pseudo_computed: &Arc<ComputedValues>,
+) -> Option<Box<ResolvedPseudoStyle>> {
+    use style::values::generics::counters::{Content, ContentItem};
+
+    if pseudo_computed.clone_display() == Display::None {
+        return None;
+    }
+    let Content::Items(items) = &pseudo_computed.get_counters().content else {
+        return None;
+    };
+    let mut text = String::new();
+    for item in items.items.iter().take(items.alt_start) {
+        if let ContentItem::String(s) = item {
+            text.push_str(s.as_ref());
+        }
+    }
+    let taffy = stylo_taffy::to_taffy_style(pseudo_computed);
+    Some(Box::new(ResolvedPseudoStyle {
+        style: ResolvedNodeStyle {
+            node_id,
+            computed: pseudo_computed.clone(),
+            taffy,
+            before: None,
+            after: None,
+        },
+        content_text: text,
+    }))
 }
 
 fn compute_element_state(doc: &Document, id: NodeId, config: &StyleConfig) -> ElementState {

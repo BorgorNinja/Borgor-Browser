@@ -9,7 +9,7 @@ use thiserror::Error;
 use url::Url;
 
 pub const DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (X11; Linux x86_64) BorgorEngine/0.3 (Rust; WebRender; SpiderMonkey)";
+    "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0";
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -125,6 +125,7 @@ pub struct NetworkClient {
     cookies: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     downloads: Arc<Mutex<Vec<DownloadItem>>>,
     blocked_domains: Arc<HashSet<&'static str>>,
+    failed_hosts: Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 impl NetworkClient {
@@ -132,8 +133,8 @@ impl NetworkClient {
         let http = reqwest::blocking::Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
             .cookie_store(true)
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(6))
+            .connect_timeout(Duration::from_secs(3))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .map_err(|e| NetError::Http {
@@ -167,6 +168,7 @@ impl NetworkClient {
             cookies: Arc::new(Mutex::new(loaded_cookies)),
             downloads: Arc::new(Mutex::new(Vec::new())),
             blocked_domains: Arc::new(blocked),
+            failed_hosts: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -189,6 +191,9 @@ impl NetworkClient {
         }
         if let Ok(mut dls) = self.downloads.lock() {
             dls.clear();
+        }
+        if let Ok(mut fh) = self.failed_hosts.lock() {
+            fh.clear();
         }
     }
 
@@ -349,6 +354,16 @@ impl NetworkClient {
         custom_headers: &[(String, String)],
         body: Option<&str>,
     ) -> Result<FetchedResource, NetError> {
+        self.request_with_bytes(method, raw_url, custom_headers, body.map(str::as_bytes))
+    }
+
+    pub fn request_with_bytes(
+        &self,
+        method: &str,
+        raw_url: &str,
+        custom_headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<FetchedResource, NetError> {
         if raw_url.starts_with("data:") {
             return parse_data_url(raw_url);
         }
@@ -407,24 +422,66 @@ impl NetworkClient {
 
         let req_method = reqwest::Method::from_bytes(method.trim().as_bytes())
             .unwrap_or(reqwest::Method::GET);
-        let mut req = self.http.request(req_method, parsed.as_str()).header(
-            reqwest::header::ACCEPT,
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/png,image/svg+xml,*/*;q=0.8",
-        );
+        let is_default_get = req_method == reqwest::Method::GET
+            && !custom_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("origin") || k.eq_ignore_ascii_case("sec-fetch-mode"));
+        let mut req = self.http.request(req_method, parsed.as_str());
+        if !custom_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
+        {
+            req = req.header(
+                reqwest::header::ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/png,image/svg+xml,*/*;q=0.8",
+            );
+        }
+        if !custom_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept-language"))
+        {
+            req = req.header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        }
+        if is_default_get {
+            req = req
+                .header("Sec-Fetch-Dest", "document")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-Site", "none")
+                .header("Sec-Fetch-User", "?1");
+        }
         if policy.do_not_track {
             req = req.header("DNT", "1");
         }
         if let Some(host) = parsed.host_str()
             && let Ok(jar) = self.cookies.lock()
-            && let Some(map) = jar.get(&host.to_ascii_lowercase())
-            && !map.is_empty()
         {
-            let cookie_hdr = map
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            req = req.header(reqwest::header::COOKIE, cookie_hdr);
+            let lower_host = host.to_ascii_lowercase();
+            let mut merged: HashMap<&str, &str> = HashMap::new();
+            // Collect parent domains first, then more specific host overrides
+            let mut suffixes = Vec::new();
+            let mut cursor = lower_host.as_str();
+            loop {
+                suffixes.push(cursor);
+                match cursor.split_once('.') {
+                    Some((_, rest)) if rest.contains('.') => cursor = rest,
+                    _ => break,
+                }
+            }
+            for dom in suffixes.into_iter().rev() {
+                if let Some(map) = jar.get(dom) {
+                    for (k, v) in map {
+                        merged.insert(k.as_str(), v.as_str());
+                    }
+                }
+            }
+            if !merged.is_empty() {
+                let cookie_hdr = merged
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                req = req.header(reqwest::header::COOKIE, cookie_hdr);
+            }
         }
         for (k, v) in custom_headers {
             req = req.header(k.as_str(), v.as_str());
@@ -436,15 +493,38 @@ impl NetworkClient {
             {
                 req = req.header(
                     reqwest::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
+                    "text/plain;charset=UTF-8",
                 );
             }
-            req = req.body(b.to_string());
+            req = req.body(b.to_vec());
         }
 
-        let resp = req.send().map_err(|e| NetError::Http {
-            url: parsed.to_string(),
-            message: e.to_string(),
+        if let Some(host) = parsed.host_str() {
+            let lower_host = host.to_ascii_lowercase();
+            if let Ok(mut fh) = self.failed_hosts.lock()
+                && let Some(&ts) = fh.get(&lower_host)
+            {
+                if ts.elapsed() < Duration::from_secs(30) {
+                    return Err(NetError::Http {
+                        url: parsed.to_string(),
+                        message: "host recently timed out or unreachable".to_string(),
+                    });
+                }
+                fh.remove(&lower_host);
+            }
+        }
+
+        let resp = req.send().map_err(|e| {
+            if (e.is_timeout() || e.is_connect() || (e.is_request() && e.status().is_none()))
+                && let Some(host) = parsed.host_str()
+                && let Ok(mut fh) = self.failed_hosts.lock()
+            {
+                fh.insert(host.to_ascii_lowercase(), std::time::Instant::now());
+            }
+            NetError::Http {
+                url: parsed.to_string(),
+                message: e.to_string(),
+            }
         })?;
 
         let status = resp.status().as_u16();
@@ -461,21 +541,39 @@ impl NetworkClient {
             .unwrap_or("application/octet-stream")
             .to_string();
 
-        // Persist any Set-Cookie headers
+        // Persist any Set-Cookie headers (honoring Domain= attribute for subdomains)
         if let Ok(final_parsed) = Url::parse(&final_url)
             && let Some(host) = final_parsed.host_str()
         {
+            let lower_host = host.to_ascii_lowercase();
             let mut updated = false;
             if let Ok(mut jar) = self.cookies.lock() {
-                let entry = jar.entry(host.to_ascii_lowercase()).or_default();
                 for (k, v) in &resp_headers {
-                    if k.eq_ignore_ascii_case("set-cookie")
-                        && let Some((kv, _)) = v.split_once(';').or(Some((v.as_str(), "")))
-                        && let Some((cname, cval)) = kv.split_once('=')
-                    {
-                        entry.insert(cname.trim().to_string(), cval.trim().to_string());
-                        updated = true;
+                    if !k.eq_ignore_ascii_case("set-cookie") {
+                        continue;
                     }
+                    let mut parts = v.split(';');
+                    let Some(kv) = parts.next() else { continue };
+                    let Some((cname, cval)) = kv.split_once('=') else {
+                        continue;
+                    };
+                    let mut target_domain = lower_host.clone();
+                    for attr in parts {
+                        if let Some((ak, av)) = attr.trim().split_once('=')
+                            && ak.trim().eq_ignore_ascii_case("domain")
+                        {
+                            let d = av.trim().trim_start_matches('.').to_ascii_lowercase();
+                            if !d.is_empty()
+                                && (lower_host == d || lower_host.ends_with(&format!(".{d}")))
+                            {
+                                target_domain = d;
+                            }
+                        }
+                    }
+                    jar.entry(target_domain)
+                        .or_default()
+                        .insert(cname.trim().to_string(), cval.trim().to_string());
+                    updated = true;
                 }
                 if updated && let Some(ref dir) = policy.data_dir {
                     let _ = fs::create_dir_all(dir);

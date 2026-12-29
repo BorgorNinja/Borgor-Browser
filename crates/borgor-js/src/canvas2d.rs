@@ -1,15 +1,73 @@
 use serde_json::Value;
 use tiny_skia::{
-    Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform,
+    BlendMode, Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap,
+    Point, Rect, SpreadMode, Stroke, Transform,
 };
 
 #[derive(Debug, Clone)]
+enum FillStyle {
+    Solid(Color),
+    LinearGrad {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stops: Vec<(f32, Color)>,
+    },
+}
+
+impl FillStyle {
+    fn apply_to_paint(&self, paint: &mut Paint<'_>) {
+        match self {
+            FillStyle::Solid(c) => paint.set_color(*c),
+            FillStyle::LinearGrad { x0, y0, x1, y1, stops } => {
+                let mut sorted = stops.clone();
+                sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let gstops: Vec<GradientStop> = sorted
+                    .iter()
+                    .map(|(off, c)| GradientStop::new(off.clamp(0.0, 1.0), *c))
+                    .collect();
+                if gstops.is_empty() {
+                    paint.set_color(Color::BLACK);
+                } else if gstops.len() == 1 {
+                    paint.set_color(sorted[0].1);
+                } else if let Some(shader) = LinearGradient::new(
+                    Point::from_xy(*x0, *y0),
+                    Point::from_xy(*x1, *y1),
+                    gstops,
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    paint.shader = shader;
+                } else {
+                    paint.set_color(sorted[0].1);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct CanvasState {
-    fill_color: Color,
+    fill_style: FillStyle,
     stroke_color: Color,
     line_width: f32,
     font_size: f32,
     transform: Transform,
+    blend_mode: BlendMode,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        Self {
+            fill_style: FillStyle::Solid(Color::BLACK),
+            stroke_color: Color::BLACK,
+            line_width: 1.0,
+            font_size: 12.0,
+            transform: Transform::identity(),
+            blend_mode: BlendMode::SourceOver,
+        }
+    }
 }
 
 pub struct CanvasSurface {
@@ -41,13 +99,7 @@ impl CanvasSurface {
             height: h,
             pixmap: Pixmap::new(w, h).expect("canvas pixmap"),
             path: PathBuilder::new(),
-            state: CanvasState {
-                fill_color: Color::BLACK,
-                stroke_color: Color::BLACK,
-                line_width: 1.0,
-                font_size: 12.0,
-                transform: Transform::identity(),
-            },
+            state: CanvasState::default(),
             stack: Vec::new(),
             dirty: true,
         }
@@ -56,12 +108,29 @@ impl CanvasSurface {
     pub fn resize(&mut self, width: u32, height: u32) {
         let w = width.clamp(1, 4096);
         let h = height.clamp(1, 4096);
-        if w != self.width || h != self.height {
-            self.width = w;
-            self.height = h;
-            self.pixmap = Pixmap::new(w, h).expect("canvas resize pixmap");
-            self.dirty = true;
-        }
+        self.width = w;
+        self.height = h;
+        self.pixmap = Pixmap::new(w, h).expect("canvas resize pixmap");
+        self.path = PathBuilder::new();
+        self.state = CanvasState::default();
+        self.stack.clear();
+        self.dirty = true;
+    }
+
+    fn make_fill_paint(&self) -> Paint<'static> {
+        let mut paint = Paint::default();
+        self.state.fill_style.apply_to_paint(&mut paint);
+        paint.blend_mode = self.state.blend_mode;
+        paint.anti_alias = true;
+        paint
+    }
+
+    fn make_stroke_paint(&self) -> Paint<'static> {
+        let mut paint = Paint::default();
+        paint.set_color(self.state.stroke_color);
+        paint.blend_mode = self.state.blend_mode;
+        paint.anti_alias = true;
+        paint
     }
 
     pub fn to_rgba_straight(&self) -> Vec<u8> {
@@ -87,12 +156,62 @@ impl CanvasSurface {
         match op {
             "fillStyle" => {
                 if let Some(s) = v.get("v").and_then(|x| x.as_str()) {
-                    self.state.fill_color = parse_css_color(s).unwrap_or(Color::BLACK);
+                    self.state.fill_style =
+                        FillStyle::Solid(parse_css_color(s).unwrap_or(Color::BLACK));
+                } else if let Some(grad) = v.get("grad").and_then(|x| x.as_object()) {
+                    let gf = |k: &str| {
+                        grad.get(k)
+                            .and_then(|x| x.as_f64())
+                            .map(|n| n as f32)
+                            .unwrap_or(0.0)
+                    };
+                    let mut stops = Vec::new();
+                    if let Some(arr) = grad.get("stops").and_then(|x| x.as_array()) {
+                        for item in arr {
+                            let off = item
+                                .get("o")
+                                .and_then(|x| x.as_f64())
+                                .map(|n| n as f32)
+                                .unwrap_or(0.0);
+                            let col = item
+                                .get("c")
+                                .and_then(|x| x.as_str())
+                                .and_then(parse_css_color)
+                                .unwrap_or(Color::BLACK);
+                            stops.push((off, col));
+                        }
+                    }
+                    self.state.fill_style = FillStyle::LinearGrad {
+                        x0: gf("x0"),
+                        y0: gf("y0"),
+                        x1: gf("x1"),
+                        y1: gf("y1"),
+                        stops,
+                    };
                 }
             }
             "strokeStyle" => {
                 if let Some(s) = v.get("v").and_then(|x| x.as_str()) {
                     self.state.stroke_color = parse_css_color(s).unwrap_or(Color::BLACK);
+                }
+            }
+            "globalCompositeOperation" => {
+                if let Some(s) = v.get("v").and_then(|x| x.as_str()) {
+                    self.state.blend_mode = match s {
+                        "source-in" => BlendMode::SourceIn,
+                        "source-out" => BlendMode::SourceOut,
+                        "source-atop" => BlendMode::SourceAtop,
+                        "destination-over" => BlendMode::DestinationOver,
+                        "destination-in" => BlendMode::DestinationIn,
+                        "destination-out" => BlendMode::DestinationOut,
+                        "destination-atop" => BlendMode::DestinationAtop,
+                        "copy" => BlendMode::Source,
+                        "xor" => BlendMode::Xor,
+                        "multiply" => BlendMode::Multiply,
+                        "screen" => BlendMode::Screen,
+                        "lighter" => BlendMode::Plus,
+                        _ => BlendMode::SourceOver,
+                    };
                 }
             }
             "lineWidth" => {
@@ -128,6 +247,19 @@ impl CanvasSurface {
                 let deg = f("angle", 0.0).to_degrees();
                 self.state.transform = self.state.transform.pre_rotate(deg);
             }
+            "setTransform" => {
+                self.state.transform = Transform::from_row(
+                    f("a", 1.0),
+                    f("b", 0.0),
+                    f("c", 0.0),
+                    f("d", 1.0),
+                    f("e", 0.0),
+                    f("f", 0.0),
+                );
+            }
+            "resetTransform" => {
+                self.state.transform = Transform::identity();
+            }
             "fillRect" => {
                 let x = f("x", 0.0);
                 let y = f("y", 0.0);
@@ -137,9 +269,7 @@ impl CanvasSurface {
                     && h > 0.0
                     && let Some(rect) = Rect::from_xywh(x, y, w, h)
                 {
-                    let mut paint = Paint::default();
-                    paint.set_color(self.state.fill_color);
-                    paint.anti_alias = true;
+                    let paint = self.make_fill_paint();
                     self.pixmap.fill_rect(rect, &paint, self.state.transform, None);
                     self.dirty = true;
                 }
@@ -155,9 +285,7 @@ impl CanvasSurface {
                         pb.push_rect(rect);
                     }
                     if let Some(path) = pb.finish() {
-                        let mut paint = Paint::default();
-                        paint.set_color(self.state.stroke_color);
-                        paint.anti_alias = true;
+                        let paint = self.make_stroke_paint();
                         let stroke = Stroke {
                             width: self.state.line_width,
                             ..Default::default()
@@ -184,7 +312,7 @@ impl CanvasSurface {
                 {
                     let mut paint = Paint::default();
                     paint.set_color(Color::TRANSPARENT);
-                    paint.blend_mode = tiny_skia::BlendMode::Source;
+                    paint.blend_mode = BlendMode::Source;
                     self.pixmap.fill_rect(rect, &paint, self.state.transform, None);
                     self.dirty = true;
                 }
@@ -200,6 +328,19 @@ impl CanvasSurface {
             }
             "lineTo" => {
                 self.path.line_to(f("x", 0.0), f("y", 0.0));
+            }
+            "bezierCurveTo" => {
+                self.path.cubic_to(
+                    f("cp1x", 0.0),
+                    f("cp1y", 0.0),
+                    f("cp2x", 0.0),
+                    f("cp2y", 0.0),
+                    f("x", 0.0),
+                    f("y", 0.0),
+                );
+            }
+            "quadraticCurveTo" => {
+                self.path.quad_to(f("cpx", 0.0), f("cpy", 0.0), f("x", 0.0), f("y", 0.0));
             }
             "rect" => {
                 let x = f("x", 0.0);
@@ -239,42 +380,61 @@ impl CanvasSurface {
                 }
             }
             "fill" => {
-                let path_builder = std::mem::replace(&mut self.path, PathBuilder::new());
-                if let Some(path) = path_builder.clone().finish() {
-                    let mut paint = Paint::default();
-                    paint.set_color(self.state.fill_color);
-                    paint.anti_alias = true;
-                    self.pixmap.fill_path(
-                        &path,
-                        &paint,
-                        FillRule::Winding,
-                        self.state.transform,
-                        None,
-                    );
-                    self.dirty = true;
+                let rule = if v.get("rule").and_then(|x| x.as_str()) == Some("evenodd") {
+                    FillRule::EvenOdd
+                } else {
+                    FillRule::Winding
+                };
+                if let Some(d) = v.get("path_d").and_then(|x| x.as_str()) {
+                    if let Some(path) = parse_svg_path_d(d) {
+                        let paint = self.make_fill_paint();
+                        self.pixmap
+                            .fill_path(&path, &paint, rule, self.state.transform, None);
+                        self.dirty = true;
+                    }
+                } else {
+                    let path_builder = std::mem::replace(&mut self.path, PathBuilder::new());
+                    if let Some(path) = path_builder.clone().finish() {
+                        let paint = self.make_fill_paint();
+                        self.pixmap
+                            .fill_path(&path, &paint, rule, self.state.transform, None);
+                        self.dirty = true;
+                    }
+                    self.path = path_builder;
                 }
-                self.path = path_builder;
             }
             "stroke" => {
-                let path_builder = std::mem::replace(&mut self.path, PathBuilder::new());
-                if let Some(path) = path_builder.clone().finish() {
-                    let mut paint = Paint::default();
-                    paint.set_color(self.state.stroke_color);
-                    paint.anti_alias = true;
-                    let stroke = Stroke {
-                        width: self.state.line_width,
-                        ..Default::default()
-                    };
-                    self.pixmap.stroke_path(
-                        &path,
-                        &paint,
-                        &stroke,
-                        self.state.transform,
-                        None,
-                    );
-                    self.dirty = true;
+                let stroke = Stroke {
+                    width: self.state.line_width,
+                    ..Default::default()
+                };
+                if let Some(d) = v.get("path_d").and_then(|x| x.as_str()) {
+                    if let Some(path) = parse_svg_path_d(d) {
+                        let paint = self.make_stroke_paint();
+                        self.pixmap.stroke_path(
+                            &path,
+                            &paint,
+                            &stroke,
+                            self.state.transform,
+                            None,
+                        );
+                        self.dirty = true;
+                    }
+                } else {
+                    let path_builder = std::mem::replace(&mut self.path, PathBuilder::new());
+                    if let Some(path) = path_builder.clone().finish() {
+                        let paint = self.make_stroke_paint();
+                        self.pixmap.stroke_path(
+                            &path,
+                            &paint,
+                            &stroke,
+                            self.state.transform,
+                            None,
+                        );
+                        self.dirty = true;
+                    }
+                    self.path = path_builder;
                 }
-                self.path = path_builder;
             }
             "fillText" => {
                 let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
@@ -353,9 +513,7 @@ impl CanvasSurface {
 
     fn draw_bitmap_text(&mut self, text: &str, x: f32, baseline_y: f32) {
         let scale = (self.state.font_size / 8.0).max(1.0);
-        let mut paint = Paint::default();
-        paint.set_color(self.state.fill_color);
-        paint.anti_alias = true;
+        let paint = self.make_fill_paint();
         let top_y = baseline_y - 7.0 * scale;
         let mut cursor_x = x;
         for ch in text.chars() {
@@ -376,6 +534,364 @@ impl CanvasSurface {
             }
             cursor_x += 6.0 * scale;
         }
+    }
+}
+
+fn parse_svg_path_d(d: &str) -> Option<Path> {
+    let bytes = d.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let skip_ws_comma = |idx: &mut usize| {
+        while *idx < len
+            && matches!(bytes[*idx], b' ' | b'\t' | b'\n' | b'\r' | b',')
+        {
+            *idx += 1;
+        }
+    };
+    let read_num = |idx: &mut usize| -> Option<f32> {
+        skip_ws_comma(idx);
+        if *idx >= len {
+            return None;
+        }
+        let start = *idx;
+        if matches!(bytes[*idx], b'+' | b'-') {
+            *idx += 1;
+        }
+        let mut has_digit = false;
+        while *idx < len && bytes[*idx].is_ascii_digit() {
+            has_digit = true;
+            *idx += 1;
+        }
+        if *idx < len && bytes[*idx] == b'.' {
+            *idx += 1;
+            while *idx < len && bytes[*idx].is_ascii_digit() {
+                has_digit = true;
+                *idx += 1;
+            }
+        }
+        if !has_digit {
+            *idx = start;
+            return None;
+        }
+        if *idx < len && matches!(bytes[*idx], b'e' | b'E') {
+            let exp_start = *idx;
+            *idx += 1;
+            if *idx < len && matches!(bytes[*idx], b'+' | b'-') {
+                *idx += 1;
+            }
+            let mut exp_digits = false;
+            while *idx < len && bytes[*idx].is_ascii_digit() {
+                exp_digits = true;
+                *idx += 1;
+            }
+            if !exp_digits {
+                *idx = exp_start;
+            }
+        }
+        std::str::from_utf8(&bytes[start..*idx]).ok()?.parse::<f32>().ok()
+    };
+    let read_flag = |idx: &mut usize| -> Option<bool> {
+        skip_ws_comma(idx);
+        if *idx >= len {
+            return None;
+        }
+        match bytes[*idx] {
+            b'0' => {
+                *idx += 1;
+                Some(false)
+            }
+            b'1' => {
+                *idx += 1;
+                Some(true)
+            }
+            _ => None,
+        }
+    };
+
+    let mut pb = PathBuilder::new();
+    let mut cx = 0.0f32;
+    let mut cy = 0.0f32;
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let mut last_ctrl: Option<(f32, f32)> = None;
+    let mut last_cmd = b' ';
+    let mut cmd = b' ';
+
+    loop {
+        skip_ws_comma(&mut i);
+        if i >= len {
+            break;
+        }
+        if bytes[i].is_ascii_alphabetic() {
+            cmd = bytes[i];
+            i += 1;
+        } else if cmd == b' ' {
+            break;
+        }
+        match cmd {
+            b'M' | b'm' => {
+                let rel = cmd == b'm';
+                let Some(mut x) = read_num(&mut i) else { break };
+                let Some(mut y) = read_num(&mut i) else { break };
+                if rel {
+                    x += cx;
+                    y += cy;
+                }
+                pb.move_to(x, y);
+                cx = x;
+                cy = y;
+                sx = x;
+                sy = y;
+                last_ctrl = None;
+                last_cmd = cmd;
+                cmd = if rel { b'l' } else { b'L' };
+            }
+            b'L' | b'l' => {
+                let rel = cmd == b'l';
+                let Some(mut x) = read_num(&mut i) else { break };
+                let Some(mut y) = read_num(&mut i) else { break };
+                if rel {
+                    x += cx;
+                    y += cy;
+                }
+                pb.line_to(x, y);
+                cx = x;
+                cy = y;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            b'H' | b'h' => {
+                let rel = cmd == b'h';
+                let Some(mut x) = read_num(&mut i) else { break };
+                if rel {
+                    x += cx;
+                }
+                pb.line_to(x, cy);
+                cx = x;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            b'V' | b'v' => {
+                let rel = cmd == b'v';
+                let Some(mut y) = read_num(&mut i) else { break };
+                if rel {
+                    y += cy;
+                }
+                pb.line_to(cx, y);
+                cy = y;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            b'C' | b'c' => {
+                let rel = cmd == b'c';
+                let (Some(mut x1), Some(mut y1), Some(mut x2), Some(mut y2), Some(mut x), Some(mut y)) = (
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                ) else {
+                    break;
+                };
+                if rel {
+                    x1 += cx;
+                    y1 += cy;
+                    x2 += cx;
+                    y2 += cy;
+                    x += cx;
+                    y += cy;
+                }
+                pb.cubic_to(x1, y1, x2, y2, x, y);
+                last_ctrl = Some((x2, y2));
+                cx = x;
+                cy = y;
+                last_cmd = cmd;
+            }
+            b'S' | b's' => {
+                let rel = cmd == b's';
+                let (Some(mut x2), Some(mut y2), Some(mut x), Some(mut y)) = (
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                ) else {
+                    break;
+                };
+                if rel {
+                    x2 += cx;
+                    y2 += cy;
+                    x += cx;
+                    y += cy;
+                }
+                let (x1, y1) = if matches!(last_cmd, b'C' | b'c' | b'S' | b's')
+                    && let Some((lx, ly)) = last_ctrl
+                {
+                    (2.0 * cx - lx, 2.0 * cy - ly)
+                } else {
+                    (cx, cy)
+                };
+                pb.cubic_to(x1, y1, x2, y2, x, y);
+                last_ctrl = Some((x2, y2));
+                cx = x;
+                cy = y;
+                last_cmd = cmd;
+            }
+            b'Q' | b'q' => {
+                let rel = cmd == b'q';
+                let (Some(mut x1), Some(mut y1), Some(mut x), Some(mut y)) = (
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                ) else {
+                    break;
+                };
+                if rel {
+                    x1 += cx;
+                    y1 += cy;
+                    x += cx;
+                    y += cy;
+                }
+                pb.quad_to(x1, y1, x, y);
+                last_ctrl = Some((x1, y1));
+                cx = x;
+                cy = y;
+                last_cmd = cmd;
+            }
+            b'T' | b't' => {
+                let rel = cmd == b't';
+                let (Some(mut x), Some(mut y)) = (read_num(&mut i), read_num(&mut i)) else {
+                    break;
+                };
+                if rel {
+                    x += cx;
+                    y += cy;
+                }
+                let (x1, y1) = if matches!(last_cmd, b'Q' | b'q' | b'T' | b't')
+                    && let Some((lx, ly)) = last_ctrl
+                {
+                    (2.0 * cx - lx, 2.0 * cy - ly)
+                } else {
+                    (cx, cy)
+                };
+                pb.quad_to(x1, y1, x, y);
+                last_ctrl = Some((x1, y1));
+                cx = x;
+                cy = y;
+                last_cmd = cmd;
+            }
+            b'A' | b'a' => {
+                let rel = cmd == b'a';
+                let (Some(rx_in), Some(ry_in), Some(rot_deg), Some(large), Some(sweep), Some(mut x), Some(mut y)) = (
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_flag(&mut i),
+                    read_flag(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                ) else {
+                    break;
+                };
+                if rel {
+                    x += cx;
+                    y += cy;
+                }
+                push_svg_arc(&mut pb, cx, cy, rx_in, ry_in, rot_deg, large, sweep, x, y);
+                cx = x;
+                cy = y;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            b'Z' | b'z' => {
+                pb.close();
+                cx = sx;
+                cy = sy;
+                last_ctrl = None;
+                last_cmd = cmd;
+                cmd = b' ';
+            }
+            _ => break,
+        }
+    }
+    pb.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_svg_arc(
+    pb: &mut PathBuilder,
+    x1: f32,
+    y1: f32,
+    rx_in: f32,
+    ry_in: f32,
+    rot_deg: f32,
+    large_arc: bool,
+    sweep: bool,
+    x2: f32,
+    y2: f32,
+) {
+    let mut rx = rx_in.abs();
+    let mut ry = ry_in.abs();
+    if rx < 1e-4 || ry < 1e-4 || ((x1 - x2).abs() < 1e-4 && (y1 - y2).abs() < 1e-4) {
+        pb.line_to(x2, y2);
+        return;
+    }
+    let phi = rot_deg.to_radians();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+    let dx2 = (x1 - x2) * 0.5;
+    let dy2 = (y1 - y2) * 0.5;
+    let x1p = cos_phi * dx2 + sin_phi * dy2;
+    let y1p = -sin_phi * dx2 + cos_phi * dy2;
+
+    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+
+    let rx2 = rx * rx;
+    let ry2 = ry * ry;
+    let x1p2 = x1p * x1p;
+    let y1p2 = y1p * y1p;
+    let num = (rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2).max(0.0);
+    let den = (rx2 * y1p2 + ry2 * x1p2).max(1e-6);
+    let coef = (num / den).sqrt() * if large_arc == sweep { -1.0 } else { 1.0 };
+    let cxp = coef * (rx * y1p / ry);
+    let cyp = coef * (-ry * x1p / rx);
+
+    let cx = cos_phi * cxp - sin_phi * cyp + (x1 + x2) * 0.5;
+    let cy = sin_phi * cxp + cos_phi * cyp + (y1 + y2) * 0.5;
+
+    let angle = |ux: f32, uy: f32, vx: f32, vy: f32| -> f32 {
+        let dot = ux * vx + uy * vy;
+        let len = ((ux * ux + uy * uy) * (vx * vx + vy * vy)).sqrt().max(1e-6);
+        let mut a = (dot / len).clamp(-1.0, 1.0).acos();
+        if ux * vy - uy * vx < 0.0 {
+            a = -a;
+        }
+        a
+    };
+    let ux = (x1p - cxp) / rx;
+    let uy = (y1p - cyp) / ry;
+    let vx = (-x1p - cxp) / rx;
+    let vy = (-y1p - cyp) / ry;
+    let theta1 = angle(1.0, 0.0, ux, uy);
+    let mut dtheta = angle(ux, uy, vx, vy);
+    if !sweep && dtheta > 0.0 {
+        dtheta -= std::f32::consts::TAU;
+    } else if sweep && dtheta < 0.0 {
+        dtheta += std::f32::consts::TAU;
+    }
+
+    let steps = ((dtheta.abs() / 0.12).ceil() as usize).clamp(4, 64);
+    for s in 1..=steps {
+        let t = theta1 + dtheta * (s as f32 / steps as f32);
+        let (st, ct) = t.sin_cos();
+        let px = cos_phi * rx * ct - sin_phi * ry * st + cx;
+        let py = sin_phi * rx * ct + cos_phi * ry * st + cy;
+        pb.line_to(px, py);
     }
 }
 

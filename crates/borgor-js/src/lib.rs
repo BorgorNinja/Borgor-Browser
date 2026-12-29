@@ -25,8 +25,8 @@ use mozjs::jsapi::JS::{
     SetPromiseRejectionTrackerCallback, ThrowOnModuleEvaluationFailure,
 };
 use mozjs::jsapi::{
-    CallArgs, Heap, JSObject, JSPROP_ENUMERATE, JS_GetFunctionObject, JS_GetScriptFilename,
-    JS_NewFunction, OnNewGlobalHookOption, Value,
+    CallArgs, Heap, JSCLASS_EMULATES_UNDEFINED, JSClass, JSObject, JSPROP_ENUMERATE,
+    JS_GetFunctionObject, JS_GetScriptFilename, JS_NewFunction, OnNewGlobalHookOption, Value,
 };
 use mozjs::jsval::{BooleanValue, Int32Value, NullValue, ObjectValue, StringValue, UndefinedValue};
 use mozjs::realm::AutoRealm;
@@ -34,7 +34,7 @@ use mozjs::rooted;
 use mozjs::rust::wrappers2::{
     EncodeStringToUTF8, GetWeakMapEntry, IsPromiseObject, JS_ClearPendingException,
     JS_DefineFunction, JS_DefineProperty, JS_GetPendingException, JS_GetProperty,
-    JS_NewGlobalObject, JS_NewPlainObject, JS_NewStringCopyN, JS_NewUCStringCopyN,
+    JS_NewGlobalObject, JS_NewObject, JS_NewPlainObject, JS_NewStringCopyN, JS_NewUCStringCopyN,
     JS_SetProperty, ModuleEvaluate, ModuleLink, NewWeakMapObject, SetWeakMapEntry,
 };
 use mozjs::rust::{
@@ -49,8 +49,8 @@ pub type FetchCallback = Arc<
             &str,
             &str,
             &[(String, String)],
-            Option<&str>,
-        ) -> Result<(u16, String, Vec<(String, String)>, String), String>
+            Option<&[u8]>,
+        ) -> Result<(u16, String, Vec<(String, String)>, Vec<u8>), String>
         + Send
         + Sync,
 >;
@@ -466,6 +466,7 @@ impl JsSession {
                 (c"__borgor_ws_close", Some(native_ws_close), 3),
                 (c"__borgor_media_cmd", Some(native_media_cmd), 2),
                 (c"__borgor_submit_form", Some(native_submit_form), 1),
+                (c"__borgor_create_html_all", Some(native_create_html_all), 0),
             ];
 
             for &(name, func, nargs) in defs {
@@ -724,6 +725,17 @@ impl JsSession {
         eval_res
     }
 
+    pub fn set_current_script(&mut self, node_id: Option<NodeId>) {
+        let code = match node_id {
+            Some(id) => format!(
+                "if (globalThis.__borgor_set_current_script) globalThis.__borgor_set_current_script({});",
+                id.0
+            ),
+            None => "if (globalThis.__borgor_set_current_script) globalThis.__borgor_set_current_script(null);".to_string(),
+        };
+        let _ = self.evaluate_raw(&code, "borgor://current_script.js");
+    }
+
     pub fn dispatch_node_event(&mut self, node_id: NodeId, event_name: &str) {
         let code = format!(
             "if (globalThis.__borgor_dispatch_node_event) globalThis.__borgor_dispatch_node_event({}, {});",
@@ -836,7 +848,7 @@ fn resolve_module_source(resolved_url: &str) -> Option<String> {
     let fetch_cb = with_active_state(|st| st.fetch_cb.clone()).flatten()?;
     fetch_cb("GET", resolved_url, &[], None)
         .ok()
-        .map(|(_, _, _, body)| body)
+        .map(|(_, _, _, body)| String::from_utf8_lossy(&body).into_owned())
 }
 
 fn resolve_specifier_with_import_map(
@@ -1789,15 +1801,27 @@ unsafe extern "C" fn native_set_attr(raw_cx: *mut RawJSContext, argc: u32, vp: *
     let val = unsafe { arg_string(&mut cx, &args, 2) };
     if id >= 0 {
         with_active_state(|st| {
-            st.doc.set_attr(NodeId(id as usize), &name, &val);
+            let nid = NodeId(id as usize);
+            let unchanged = st
+                .doc
+                .node(nid)
+                .as_element()
+                .and_then(|el| el.get_attr(&name))
+                .is_some_and(|old| old == val);
+            if unchanged {
+                return;
+            }
+            st.doc.set_attr(nid, &name, &val);
             st.dom_dirty = true;
-            st.mutation_queue.push(MutationEventRecord {
-                kind: "attributes".to_string(),
-                target: id as usize,
-                attribute_name: Some(name),
-                added_nodes: Vec::new(),
-                removed_nodes: Vec::new(),
-            });
+            if st.mutation_queue.len() < 512 {
+                st.mutation_queue.push(MutationEventRecord {
+                    kind: "attributes".to_string(),
+                    target: id as usize,
+                    attribute_name: Some(name),
+                    added_nodes: Vec::new(),
+                    removed_nodes: Vec::new(),
+                });
+            }
         });
     }
     args.rval().set(UndefinedValue());
@@ -1815,13 +1839,15 @@ unsafe extern "C" fn native_remove_attr(raw_cx: *mut RawJSContext, argc: u32, vp
                 el.remove_attr(&name);
                 st.doc.dirty_generation += 1;
                 st.dom_dirty = true;
-                st.mutation_queue.push(MutationEventRecord {
-                    kind: "attributes".to_string(),
-                    target: id as usize,
-                    attribute_name: Some(name),
-                    added_nodes: Vec::new(),
-                    removed_nodes: Vec::new(),
-                });
+                if st.mutation_queue.len() < 512 {
+                    st.mutation_queue.push(MutationEventRecord {
+                        kind: "attributes".to_string(),
+                        target: id as usize,
+                        attribute_name: Some(name),
+                        added_nodes: Vec::new(),
+                        removed_nodes: Vec::new(),
+                    });
+                }
             }
         });
     }
@@ -2293,8 +2319,17 @@ unsafe extern "C" fn native_http_request(
     let method = unsafe { arg_string(&mut cx, &args, 0) };
     let raw_url = unsafe { arg_string(&mut cx, &args, 1) };
     let hdr_json = unsafe { arg_string(&mut cx, &args, 2) };
-    let body_opt = if args.argc_ >= 4 && !(*args.get(3)).is_null_or_undefined() {
-        Some(unsafe { arg_string(&mut cx, &args, 3) })
+    let body_bytes: Option<Vec<u8>> = if args.argc_ >= 4 && !(*args.get(3)).is_null_or_undefined() {
+        let raw_body = unsafe { arg_string(&mut cx, &args, 3) };
+        if let Some(b64) = raw_body.strip_prefix("__BORGOR_B64__:") {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .ok()
+                .or_else(|| Some(raw_body.into_bytes()))
+        } else {
+            Some(raw_body.into_bytes())
+        }
     } else {
         None
     };
@@ -2310,16 +2345,43 @@ unsafe extern "C" fn native_http_request(
         serde_json::from_str(&hdr_json).unwrap_or_default();
 
     let out = if let Some(cb) = cb_opt {
-        match cb(&method, &resolved_url, &headers, body_opt.as_deref()) {
-            Ok((status, final_url, resp_headers, body)) => serde_json::json!({
-                "ok_net": true,
-                "status": status,
-                "statusText": if status < 400 { "OK" } else { "Error" },
-                "url": final_url,
-                "headers": resp_headers,
-                "body": body,
-            })
-            .to_string(),
+        match cb(&method, &resolved_url, &headers, body_bytes.as_deref()) {
+            Ok((status, final_url, resp_headers, body)) => {
+                let ct = resp_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_binary_ct = ct.contains("wasm")
+                    || ct.contains("octet-stream")
+                    || ct.contains("protobuf")
+                    || ct.starts_with("image/")
+                    || ct.starts_with("audio/")
+                    || ct.starts_with("video/");
+                if !is_binary_ct && let Ok(text) = std::str::from_utf8(&body) {
+                    serde_json::json!({
+                        "ok_net": true,
+                        "status": status,
+                        "statusText": if status < 400 { "OK" } else { "Error" },
+                        "url": final_url,
+                        "headers": resp_headers,
+                        "body": text,
+                    })
+                    .to_string()
+                } else {
+                    use base64::Engine as _;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&body);
+                    serde_json::json!({
+                        "ok_net": true,
+                        "status": status,
+                        "statusText": if status < 400 { "OK" } else { "Error" },
+                        "url": final_url,
+                        "headers": resp_headers,
+                        "body_b64": b64,
+                    })
+                    .to_string()
+                }
+            }
             Err(err) => serde_json::json!({
                 "ok_net": false,
                 "error": err,
@@ -2358,7 +2420,7 @@ unsafe extern "C" fn native_canvas_op(
                 .canvases
                 .entry(nid)
                 .or_insert_with(|| CanvasSurface::new(w, h));
-            if cw > 0 && ch > 0 && op_json.contains("\"init\"") {
+            if cw > 0 && ch > 0 && (op_json.contains("\"init\"") || op_json.contains("\"resize\"")) {
                 surf.resize(w, h);
             }
             let out = surf.apply_op(&op_json);
@@ -2502,6 +2564,34 @@ unsafe extern "C" fn native_submit_form(
     true
 }
 
+struct SyncJSClass(JSClass);
+unsafe impl Sync for SyncJSClass {}
+
+static HTML_ALL_CLASS: SyncJSClass = SyncJSClass(JSClass {
+    name: c"HTMLAllCollection".as_ptr(),
+    flags: JSCLASS_EMULATES_UNDEFINED,
+    cOps: ptr::null(),
+    spec: ptr::null(),
+    ext: ptr::null(),
+    oOps: ptr::null(),
+});
+
+unsafe extern "C" fn native_create_html_all(
+    raw_cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(raw_cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let obj = unsafe { JS_NewObject(&mut cx, &HTML_ALL_CLASS.0) };
+    if obj.is_null() {
+        args.rval().set(UndefinedValue());
+    } else {
+        args.rval().set(ObjectValue(obj));
+    }
+    true
+}
+
 fn js_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -2560,7 +2650,7 @@ mod tests {
                 200,
                 url.to_string(),
                 vec![("content-type".to_string(), "application/json".to_string())],
-                format!(r#"{{"method":"{method}","ok":true}}"#),
+                format!(r#"{{"method":"{method}","ok":true}}"#).into_bytes(),
             ))
         }));
 
@@ -2722,6 +2812,45 @@ mod tests {
                 .parse::<i32>()
                 .unwrap()
                 >= 1
+        );
+
+        assert_eq!(
+            js.evaluate(
+                r#"
+                const allChecks = [
+                    typeof document.all === "undefined",
+                    Boolean(document.all) === false,
+                    document.all == undefined,
+                    document.all == null,
+                    document.all !== undefined,
+                    document.all !== null
+                ].every(Boolean);
+
+                const frag = new DocumentFragment();
+                const fragChecks = frag.nodeType === 11 && frag.ownerDocument === document && typeof frag.ownerDocument.createElement === "function";
+
+                const st = document.createElement("style");
+                st.textContent = ".card { color: red; } @media (min-width: 600px) { .card { color: blue; } }";
+                document.head.appendChild(st);
+                const cssChecks = st.sheet && st.sheet.cssRules.length === 2
+                    && st.sheet.cssRules[0].selectorText === ".card"
+                    && st.sheet.cssRules[0].style.color === "red"
+                    && st.sheet.cssRules[1].type === 4
+                    && st.sheet.cssRules[1].cssRules[0].selectorText === ".card";
+
+                const sel = document.createElement("select");
+                const o1 = new Option("English", "en", true, true);
+                const o2 = new Option("Japanese", "ja", false, false);
+                sel.appendChild(o1);
+                sel.appendChild(o2);
+                const selectChecks = sel.options.length === 2 && sel.selectedIndex === 0 && sel.value === "en" && o1.selected === true && o2.selected === false;
+
+                [allChecks, fragChecks, cssChecks, selectChecks].join(":")
+                "#,
+                "compat_checks.js",
+            )
+            .unwrap(),
+            "true:true:true:true"
         );
 
         {

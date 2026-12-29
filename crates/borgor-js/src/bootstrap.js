@@ -408,35 +408,95 @@
 
     g.matchMedia = function(query) {
         var dark = __borgor_is_dark();
-        var q = String(query).toLowerCase();
-        var matches = q.indexOf("prefers-color-scheme: dark") !== -1 ? dark :
-                      (q.indexOf("prefers-color-scheme: light") !== -1 ? !dark : false);
+        var raw = String(query || "").trim();
+        var q = raw.toLowerCase();
+        function evalPart(part) {
+            part = part.trim();
+            if (!part || part === "all" || part === "screen") return true;
+            if (part === "print") return false;
+            var neg = false;
+            if (part.indexOf("not ") === 0) { neg = true; part = part.slice(4).trim(); }
+            if (part.indexOf("only ") === 0) { part = part.slice(5).trim(); }
+            var clauses = part.split(/\s+and\s+/);
+            var ok = true;
+            for (var i = 0; i < clauses.length; i++) {
+                var c = clauses[i].trim();
+                if (!c || c === "all" || c === "screen") continue;
+                if (c === "print") { ok = false; break; }
+                var m = c.match(/^\(\s*([a-z-]+)\s*(?::\s*([^)]+))?\s*\)$/);
+                if (!m) continue;
+                var feat = m[1];
+                var val = (m[2] || "").trim();
+                if (feat === "prefers-color-scheme") {
+                    if (val === "dark" && !dark) ok = false;
+                    else if (val === "light" && dark) ok = false;
+                } else if (feat === "prefers-reduced-motion") {
+                    if (val === "reduce") ok = false;
+                } else if (feat === "pointer" || feat === "any-pointer") {
+                    if (val !== "fine") ok = false;
+                } else if (feat === "hover" || feat === "any-hover") {
+                    if (val !== "hover") ok = false;
+                } else if (feat === "orientation") {
+                    var isLand = g.innerWidth >= g.innerHeight;
+                    if (val === "landscape" && !isLand) ok = false;
+                    if (val === "portrait" && isLand) ok = false;
+                } else if (feat === "min-width" || feat === "max-width" || feat === "min-height" || feat === "max-height") {
+                    var num = parseFloat(val);
+                    if (!isNaN(num)) {
+                        var px = val.indexOf("em") >= 0 ? num * 16 : num;
+                        var cur = (feat.indexOf("width") >= 0) ? g.innerWidth : g.innerHeight;
+                        if (feat.indexOf("min-") === 0 && !(cur >= px)) ok = false;
+                        if (feat.indexOf("max-") === 0 && !(cur <= px)) ok = false;
+                    }
+                }
+                if (!ok) break;
+            }
+            return neg ? !ok : ok;
+        }
+        var groups = q.split(",");
+        var matches = false;
+        for (var gi = 0; gi < groups.length; gi++) {
+            if (evalPart(groups[gi])) { matches = true; break; }
+        }
         return {
-            media: query,
+            media: raw,
             matches: matches,
+            onchange: null,
             addListener: function() {},
             removeListener: function() {},
             addEventListener: function() {},
-            removeEventListener: function() {}
+            removeEventListener: function() {},
+            dispatchEvent: function() { return true; }
         };
     };
 
     // Events with capture/bubble support
-    g.Event = function(type, opts) {
+    function BorgorEvent(type, opts) {
         this.type = type !== undefined ? String(type) : "";
         this.bubbles = !!(opts && opts.bubbles);
         this.cancelable = !!(opts && opts.cancelable);
+        this.composed = !!(opts && opts.composed);
         this.defaultPrevented = false;
         this.cancelBubble = false;
         this._stopImmediate = false;
+        this._composedPath = null;
         this.target = null;
         this.currentTarget = null;
         this.eventPhase = 0;
         this.timeStamp = g.performance ? g.performance.now() : 0;
-    };
+    }
+    g.Event = BorgorEvent;
     g.Event.CAPTURING_PHASE = 1;
     g.Event.AT_TARGET = 2;
     g.Event.BUBBLING_PHASE = 3;
+    Object.defineProperty(g.Event.prototype, "srcElement", {
+        configurable: true,
+        get: function() { return this.target; }
+    });
+    g.Event.prototype.composedPath = function() {
+        if (this._composedPath) return this._composedPath.slice();
+        return this.target ? [this.target] : [];
+    };
     g.Event.prototype.preventDefault = function() { if (this.cancelable) this.defaultPrevented = true; };
     g.Event.prototype.stopPropagation = function() { this.cancelBubble = true; };
     g.Event.prototype.stopImmediatePropagation = function() { this.cancelBubble = true; this._stopImmediate = true; };
@@ -445,44 +505,48 @@
         this.bubbles = !!bubbles;
         this.cancelable = !!cancelable;
     };
-    g.CustomEvent = function(type, opts) {
-        g.Event.call(this, type, opts);
+    function BorgorCustomEvent(type, opts) {
+        BorgorEvent.call(this, type, opts);
         this.detail = opts ? opts.detail : null;
-    };
-    g.CustomEvent.prototype = Object.create(g.Event.prototype);
-    g.CustomEvent.prototype.constructor = g.CustomEvent;
-    g.CustomEvent.prototype.initCustomEvent = function(type, bubbles, cancelable, detail) {
+    }
+    BorgorCustomEvent.prototype = Object.create(BorgorEvent.prototype);
+    BorgorCustomEvent.prototype.constructor = BorgorCustomEvent;
+    BorgorCustomEvent.prototype.initCustomEvent = function(type, bubbles, cancelable, detail) {
         this.initEvent(type, bubbles, cancelable);
         this.detail = detail === undefined ? null : detail;
     };
-    g.UIEvent = function(type, opts) {
-        g.Event.call(this, type, opts);
+    g.CustomEvent = BorgorCustomEvent;
+    function BorgorUIEvent(type, opts) {
+        BorgorEvent.call(this, type, opts);
         this.detail = (opts && opts.detail) || 0;
         this.view = (opts && opts.view) || g;
-    };
-    g.UIEvent.prototype = Object.create(g.Event.prototype);
-    g.UIEvent.prototype.constructor = g.UIEvent;
-    g.MouseEvent = function(type, opts) {
-        g.UIEvent.call(this, type, opts);
+    }
+    BorgorUIEvent.prototype = Object.create(BorgorEvent.prototype);
+    BorgorUIEvent.prototype.constructor = BorgorUIEvent;
+    g.UIEvent = BorgorUIEvent;
+    function BorgorMouseEvent(type, opts) {
+        BorgorUIEvent.call(this, type, opts);
         this.clientX = (opts && opts.clientX) || 0;
         this.clientY = (opts && opts.clientY) || 0;
         this.button = (opts && opts.button) || 0;
-    };
-    g.MouseEvent.prototype = Object.create(g.UIEvent.prototype);
-    g.MouseEvent.prototype.constructor = g.MouseEvent;
-    g.KeyboardEvent = function(type, opts) {
-        g.UIEvent.call(this, type, opts);
+    }
+    BorgorMouseEvent.prototype = Object.create(BorgorUIEvent.prototype);
+    BorgorMouseEvent.prototype.constructor = BorgorMouseEvent;
+    g.MouseEvent = BorgorMouseEvent;
+    function BorgorKeyboardEvent(type, opts) {
+        BorgorUIEvent.call(this, type, opts);
         this.key = (opts && opts.key) || "";
         this.code = (opts && opts.code) || "";
-    };
-    g.KeyboardEvent.prototype = Object.create(g.UIEvent.prototype);
-    g.KeyboardEvent.prototype.constructor = g.KeyboardEvent;
+    }
+    BorgorKeyboardEvent.prototype = Object.create(BorgorUIEvent.prototype);
+    BorgorKeyboardEvent.prototype.constructor = BorgorKeyboardEvent;
+    g.KeyboardEvent = BorgorKeyboardEvent;
     ["FocusEvent", "InputEvent", "MessageEvent", "ErrorEvent", "PromiseRejectionEvent", "HashChangeEvent", "PopStateEvent", "PageTransitionEvent", "AnimationEvent", "TransitionEvent", "WheelEvent", "PointerEvent", "TouchEvent", "DragEvent", "ClipboardEvent", "ProgressEvent", "StorageEvent", "CloseEvent", "SubmitEvent", "ToggleEvent", "CompositionEvent", "SecurityPolicyViolationEvent", "BeforeUnloadEvent", "MediaQueryListEvent"].forEach(function(name) {
         g[name] = function(type, opts) {
-            g.Event.call(this, type, opts);
+            BorgorEvent.call(this, type, opts);
             if (opts && typeof opts === "object") Object.assign(this, opts);
         };
-        g[name].prototype = Object.create(g.Event.prototype);
+        g[name].prototype = Object.create(BorgorEvent.prototype);
         g[name].prototype.constructor = g[name];
     });
     g.DOMException = g.DOMException || function(message, name) {
@@ -772,6 +836,53 @@
     };
     g.Response = Response;
 
+    function bytesToBase64(bytes) {
+        var bin = "";
+        for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return g.btoa(bin);
+    }
+    function base64ToBytes(b64) {
+        var bin = g.atob(b64 || "");
+        var out = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i) & 0xff;
+        return out;
+    }
+    function serializeHttpBody(body, headers) {
+        if (body == null) return null;
+        if (typeof body === "string") return body;
+        if (body instanceof ArrayBuffer) {
+            return "__BORGOR_B64__:" + bytesToBase64(new Uint8Array(body));
+        }
+        if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(body)) {
+            return "__BORGOR_B64__:" + bytesToBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+        }
+        if (g.URLSearchParams && body instanceof g.URLSearchParams) {
+            if (headers && !headers.has("content-type")) {
+                headers.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8");
+            }
+            return body.toString();
+        }
+        if (g.Blob && body instanceof g.Blob) {
+            if (headers && body.type && !headers.has("content-type")) {
+                headers.set("content-type", body.type);
+            }
+            return body._text !== undefined ? String(body._text) : String(body);
+        }
+        if (g.FormData && body instanceof g.FormData) {
+            var pairs = [];
+            if (body._entries) {
+                for (var i = 0; i < body._entries.length; i++) {
+                    pairs.push(encodeURIComponent(body._entries[i][0]) + "=" + encodeURIComponent(String(body._entries[i][1])));
+                }
+            }
+            if (headers && !headers.has("content-type")) {
+                headers.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8");
+            }
+            return pairs.join("&");
+        }
+        return String(body);
+    }
+
     g.fetch = function(input, init) {
         const req = input instanceof Request ? input : new Request(input, init);
         if (req.signal && req.signal.aborted) {
@@ -779,18 +890,20 @@
         }
         return new Promise(function(resolve, reject) {
             try {
+                const bodyPayload = serializeHttpBody(req.body, req.headers);
                 const raw = __borgor_http_request(
                     req.method,
                     req.url,
                     JSON.stringify(req.headers._toPairs()),
-                    req.body == null ? null : String(req.body)
+                    bodyPayload
                 );
                 const res = JSON.parse(raw);
                 if (!res.ok_net) {
                     reject(new Error(res.error || "NetworkError"));
                     return;
                 }
-                resolve(new Response(res.body || "", {
+                const respBody = res.body_b64 !== undefined ? base64ToBytes(res.body_b64) : (res.body || "");
+                resolve(new Response(respBody, {
                     status: res.status || 200,
                     statusText: res.statusText || "OK",
                     url: res.url || req.url,
@@ -808,55 +921,150 @@
         this.statusText = "";
         this.responseText = "";
         this.response = "";
+        this.responseType = "";
         this.responseURL = "";
+        this.withCredentials = false;
+        this.timeout = 0;
         this._method = "GET";
         this._url = "";
+        this._async = true;
+        this._aborted = false;
         this._headers = new Headers();
+        this._respHeaders = [];
         this._listeners = Object.create(null);
         this.onreadystatechange = null;
         this.onload = null;
+        this.onloadend = null;
+        this.onloadstart = null;
+        this.onprogress = null;
         this.onerror = null;
+        this.onabort = null;
+        this.ontimeout = null;
+        this.upload = {
+            addEventListener: function() {},
+            removeEventListener: function() {},
+            dispatchEvent: function() { return true; }
+        };
     }
-    XMLHttpRequest.prototype.open = function(method, url) {
+    XMLHttpRequest.UNSENT = 0;
+    XMLHttpRequest.OPENED = 1;
+    XMLHttpRequest.HEADERS_RECEIVED = 2;
+    XMLHttpRequest.LOADING = 3;
+    XMLHttpRequest.DONE = 4;
+    XMLHttpRequest.prototype.UNSENT = 0;
+    XMLHttpRequest.prototype.OPENED = 1;
+    XMLHttpRequest.prototype.HEADERS_RECEIVED = 2;
+    XMLHttpRequest.prototype.LOADING = 3;
+    XMLHttpRequest.prototype.DONE = 4;
+    XMLHttpRequest.prototype._emit = function(type) {
+        var ev = new g.Event(type);
+        ev.target = this;
+        ev.currentTarget = this;
+        var prop = this["on" + type];
+        if (typeof prop === "function") {
+            try { prop.call(this, ev); } catch (e) { if (g.console && g.console.error) g.console.error(e); }
+        }
+        var list = (this._listeners[type] || []).slice();
+        for (var i = 0; i < list.length; i++) {
+            try { list[i].call(this, ev); } catch (e) { if (g.console && g.console.error) g.console.error(e); }
+        }
+    };
+    XMLHttpRequest.prototype.open = function(method, url, asyncFlag) {
         this._method = String(method || "GET").toUpperCase();
         this._url = String(url);
+        this._async = asyncFlag !== false;
+        this._aborted = false;
+        this._headers = new Headers();
         this.readyState = 1;
-        if (this.onreadystatechange) this.onreadystatechange();
+        this._emit("readystatechange");
     };
     XMLHttpRequest.prototype.setRequestHeader = function(k, v) { this._headers.set(k, v); };
+    XMLHttpRequest.prototype.overrideMimeType = function() {};
     XMLHttpRequest.prototype.addEventListener = function(type, fn) {
+        if (typeof fn !== "function") return;
         if (!this._listeners[type]) this._listeners[type] = [];
         this._listeners[type].push(fn);
     };
+    XMLHttpRequest.prototype.removeEventListener = function(type, fn) {
+        if (!this._listeners[type]) return;
+        this._listeners[type] = this._listeners[type].filter(function(f) { return f !== fn; });
+    };
+    XMLHttpRequest.prototype.dispatchEvent = function(ev) {
+        if (ev && ev.type) this._emit(ev.type);
+        return true;
+    };
     XMLHttpRequest.prototype.getAllResponseHeaders = function() {
-        return this._respHeaders ? this._respHeaders.map(p => p[0] + ": " + p[1]).join("\r\n") : "";
+        return this._respHeaders ? this._respHeaders.map(function(p) { return p[0] + ": " + p[1]; }).join("\r\n") : "";
+    };
+    XMLHttpRequest.prototype.getResponseHeader = function(name) {
+        var target = String(name || "").toLowerCase();
+        var vals = [];
+        for (var i = 0; i < (this._respHeaders || []).length; i++) {
+            if (String(this._respHeaders[i][0]).toLowerCase() === target) {
+                vals.push(this._respHeaders[i][1]);
+            }
+        }
+        return vals.length ? vals.join(", ") : null;
+    };
+    XMLHttpRequest.prototype.abort = function() {
+        this._aborted = true;
+        this.readyState = 0;
+        this._emit("abort");
+        this._emit("loadend");
     };
     XMLHttpRequest.prototype.send = function(body) {
         const self = this;
-        const raw = __borgor_http_request(
-            this._method,
-            this._url,
-            JSON.stringify(this._headers._toPairs()),
-            body == null ? null : String(body)
-        );
-        const res = JSON.parse(raw);
-        if (!res.ok_net) {
+        const bodyPayload = serializeHttpBody(body, this._headers);
+        function finish() {
+            if (self._aborted) return;
+            const raw = __borgor_http_request(
+                self._method,
+                self._url,
+                JSON.stringify(self._headers._toPairs()),
+                bodyPayload
+            );
+            const res = JSON.parse(raw);
+            if (!res.ok_net) {
+                self.readyState = 4;
+                self.status = 0;
+                self._emit("readystatechange");
+                self._emit("error");
+                self._emit("loadend");
+                return;
+            }
+            self.status = res.status || 200;
+            self.statusText = res.statusText || "OK";
+            self.responseURL = res.url || self._url;
+            self._respHeaders = res.headers || [];
+            var rawBytes = res.body_b64 !== undefined ? base64ToBytes(res.body_b64) : null;
+            var textBody = rawBytes
+                ? (g.TextDecoder ? new g.TextDecoder().decode(rawBytes) : "")
+                : (res.body || "");
+            self.responseText = textBody;
+            if (self.responseType === "json") {
+                try { self.response = JSON.parse(textBody); } catch (_e) { self.response = null; }
+            } else if (self.responseType === "arraybuffer") {
+                var u8 = rawBytes || (g.TextEncoder ? new g.TextEncoder().encode(textBody) : new Uint8Array(0));
+                self.response = u8.buffer;
+            } else if (self.responseType === "blob") {
+                self.response = new g.Blob([rawBytes || textBody], { type: self.getResponseHeader("content-type") || "" });
+            } else {
+                self.response = textBody;
+            }
+            self.readyState = 2;
+            self._emit("readystatechange");
+            self.readyState = 3;
+            self._emit("readystatechange");
             self.readyState = 4;
-            self.status = 0;
-            if (self.onreadystatechange) self.onreadystatechange();
-            if (self.onerror) self.onerror(new g.Event("error"));
-            return;
+            self._emit("readystatechange");
+            self._emit("load");
+            self._emit("loadend");
         }
-        self.status = res.status || 200;
-        self.statusText = res.statusText || "OK";
-        self.responseURL = res.url || self._url;
-        self.responseText = res.body || "";
-        self.response = self.responseText;
-        self._respHeaders = res.headers || [];
-        self.readyState = 4;
-        if (self.onreadystatechange) self.onreadystatechange();
-        if (self.onload) self.onload(new g.Event("load"));
-        for (const fn of (self._listeners.load || [])) fn.call(self, new g.Event("load"));
+        if (this._async) {
+            g.queueMicrotask(finish);
+        } else {
+            finish();
+        }
     };
     g.XMLHttpRequest = XMLHttpRequest;
 
@@ -937,6 +1145,9 @@
             obj._listeners[type] = obj._listeners[type].filter(function(f) { return f !== fn; });
         };
         obj.dispatchEvent = function(ev) {
+            if (!ev) return true;
+            if (!ev.target) ev.target = obj;
+            ev.currentTarget = obj;
             var h = obj["on" + ev.type];
             if (typeof h === "function") h.call(obj, ev);
             var list = obj._listeners[ev.type] || [];
@@ -1156,19 +1367,103 @@
         upperBound: function(u) { return { upper: u }; }
     };
 
-    // CanvasRenderingContext2D
+    // Path2D & CanvasRenderingContext2D
+    g.Path2D = function(pathOrD) {
+        if (pathOrD && typeof pathOrD === "object" && typeof pathOrD._d === "string") {
+            this._d = pathOrD._d;
+        } else if (typeof pathOrD === "string") {
+            this._d = pathOrD;
+        } else {
+            this._d = "";
+        }
+    };
+    g.Path2D.prototype.addPath = function(p) {
+        if (p && typeof p._d === "string") this._d += " " + p._d;
+    };
+    g.Path2D.prototype.moveTo = function(x, y) { this._d += " M " + (Number(x)||0) + " " + (Number(y)||0); };
+    g.Path2D.prototype.lineTo = function(x, y) { this._d += " L " + (Number(x)||0) + " " + (Number(y)||0); };
+    g.Path2D.prototype.closePath = function() { this._d += " Z"; };
+    g.Path2D.prototype.rect = function(x, y, w, h) {
+        var rx = Number(x)||0, ry = Number(y)||0, rw = Number(w)||0, rh = Number(h)||0;
+        this._d += " M " + rx + " " + ry + " H " + (rx + rw) + " V " + (ry + rh) + " H " + rx + " Z";
+    };
+    function CanvasGradient(x0, y0, x1, y1) {
+        this._x0 = Number(x0) || 0;
+        this._y0 = Number(y0) || 0;
+        this._x1 = Number(x1) || 0;
+        this._y1 = Number(y1) || 0;
+        this._stops = [];
+    }
+    CanvasGradient.prototype.addColorStop = function(offset, color) {
+        this._stops.push({ o: Number(offset) || 0, c: String(color || "#000") });
+    };
+    g.CanvasGradient = CanvasGradient;
     function makeCanvas2D(nodeId) {
+        var _fillStyle = "#000000";
+        var _strokeStyle = "#000000";
+        var _lineWidth = 1;
+        var _font = "10px sans-serif";
+        var _gco = "source-over";
+        var _textAlign = "start";
+        var _textBaseline = "alphabetic";
         return {
             canvas: wrapNode(nodeId),
-            set fillStyle(v) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "fillStyle", v: String(v) }), 0, 0); },
-            set strokeStyle(v) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "strokeStyle", v: String(v) }), 0, 0); },
-            set lineWidth(v) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "lineWidth", v: Number(v) || 1 }), 0, 0); },
-            set font(v) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "font", v: String(v) }), 0, 0); },
+            get fillStyle() { return _fillStyle; },
+            set fillStyle(v) {
+                _fillStyle = v;
+                if (v && typeof v === "object" && Array.isArray(v._stops)) {
+                    __borgor_canvas_op(nodeId, JSON.stringify({
+                        op: "fillStyle",
+                        grad: { x0: v._x0, y0: v._y0, x1: v._x1, y1: v._y1, stops: v._stops }
+                    }), 0, 0);
+                } else {
+                    __borgor_canvas_op(nodeId, JSON.stringify({ op: "fillStyle", v: String(v) }), 0, 0);
+                }
+            },
+            get strokeStyle() { return _strokeStyle; },
+            set strokeStyle(v) {
+                _strokeStyle = v;
+                __borgor_canvas_op(nodeId, JSON.stringify({ op: "strokeStyle", v: String(v) }), 0, 0);
+            },
+            get lineWidth() { return _lineWidth; },
+            set lineWidth(v) {
+                _lineWidth = Number(v) || 1;
+                __borgor_canvas_op(nodeId, JSON.stringify({ op: "lineWidth", v: _lineWidth }), 0, 0);
+            },
+            get font() { return _font; },
+            set font(v) {
+                _font = String(v);
+                __borgor_canvas_op(nodeId, JSON.stringify({ op: "font", v: _font }), 0, 0);
+            },
+            get globalCompositeOperation() { return _gco; },
+            set globalCompositeOperation(v) {
+                _gco = String(v || "source-over");
+                __borgor_canvas_op(nodeId, JSON.stringify({ op: "globalCompositeOperation", v: _gco }), 0, 0);
+            },
+            get textAlign() { return _textAlign; },
+            set textAlign(v) { _textAlign = String(v || "start"); },
+            get textBaseline() { return _textBaseline; },
+            set textBaseline(v) { _textBaseline = String(v || "alphabetic"); },
+            createLinearGradient: function(x0, y0, x1, y1) { return new CanvasGradient(x0, y0, x1, y1); },
+            createRadialGradient: function(x0, y0, _r0, x1, y1, _r1) { return new CanvasGradient(x0, y0, x1, y1); },
+            measureText: function(t) {
+                var m = String(_font).match(/(\d+(?:\.\d+)?)px/);
+                var sz = m ? Number(m[1]) : 12;
+                return { width: String(t || "").length * sz * 0.6 };
+            },
             save: function() { __borgor_canvas_op(nodeId, '{"op":"save"}', 0, 0); },
             restore: function() { __borgor_canvas_op(nodeId, '{"op":"restore"}', 0, 0); },
             translate: function(x, y) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "translate", x: Number(x)||0, y: Number(y)||0 }), 0, 0); },
             scale: function(x, y) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "scale", x: Number(x)||1, y: Number(y)||1 }), 0, 0); },
             rotate: function(a) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "rotate", angle: Number(a)||0 }), 0, 0); },
+            setTransform: function(a, b, c, d, e, f) {
+                if (a && typeof a === "object") {
+                    __borgor_canvas_op(nodeId, JSON.stringify({ op: "setTransform", a: Number(a.a)||1, b: Number(a.b)||0, c: Number(a.c)||0, d: Number(a.d)||1, e: Number(a.e)||0, f: Number(a.f)||0 }), 0, 0);
+                } else {
+                    __borgor_canvas_op(nodeId, JSON.stringify({ op: "setTransform", a: Number(a)||1, b: Number(b)||0, c: Number(c)||0, d: Number(d)||1, e: Number(e)||0, f: Number(f)||0 }), 0, 0);
+                }
+            },
+            resetTransform: function() { __borgor_canvas_op(nodeId, '{"op":"resetTransform"}', 0, 0); },
             fillRect: function(x, y, w, h) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "fillRect", x: Number(x)||0, y: Number(y)||0, w: Number(w)||0, h: Number(h)||0 }), 0, 0); },
             strokeRect: function(x, y, w, h) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "strokeRect", x: Number(x)||0, y: Number(y)||0, w: Number(w)||0, h: Number(h)||0 }), 0, 0); },
             clearRect: function(x, y, w, h) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "clearRect", x: Number(x)||0, y: Number(y)||0, w: Number(w)||0, h: Number(h)||0 }), 0, 0); },
@@ -1176,10 +1471,29 @@
             closePath: function() { __borgor_canvas_op(nodeId, '{"op":"closePath"}', 0, 0); },
             moveTo: function(x, y) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "moveTo", x: Number(x)||0, y: Number(y)||0 }), 0, 0); },
             lineTo: function(x, y) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "lineTo", x: Number(x)||0, y: Number(y)||0 }), 0, 0); },
+            bezierCurveTo: function(cp1x, cp1y, cp2x, cp2y, x, y) {
+                __borgor_canvas_op(nodeId, JSON.stringify({ op: "bezierCurveTo", cp1x: Number(cp1x)||0, cp1y: Number(cp1y)||0, cp2x: Number(cp2x)||0, cp2y: Number(cp2y)||0, x: Number(x)||0, y: Number(y)||0 }), 0, 0);
+            },
+            quadraticCurveTo: function(cpx, cpy, x, y) {
+                __borgor_canvas_op(nodeId, JSON.stringify({ op: "quadraticCurveTo", cpx: Number(cpx)||0, cpy: Number(cpy)||0, x: Number(x)||0, y: Number(y)||0 }), 0, 0);
+            },
             rect: function(x, y, w, h) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "rect", x: Number(x)||0, y: Number(y)||0, w: Number(w)||0, h: Number(h)||0 }), 0, 0); },
+            roundRect: function(x, y, w, h) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "rect", x: Number(x)||0, y: Number(y)||0, w: Number(w)||0, h: Number(h)||0 }), 0, 0); },
             arc: function(x, y, r, s, e, ccw) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "arc", x: Number(x)||0, y: Number(y)||0, r: Number(r)||0, start: Number(s)||0, end: Number(e)||0, ccw: !!ccw }), 0, 0); },
-            fill: function() { __borgor_canvas_op(nodeId, '{"op":"fill"}', 0, 0); },
-            stroke: function() { __borgor_canvas_op(nodeId, '{"op":"stroke"}', 0, 0); },
+            fill: function(pathOrRule, rule) {
+                if (pathOrRule && typeof pathOrRule === "object" && typeof pathOrRule._d === "string") {
+                    __borgor_canvas_op(nodeId, JSON.stringify({ op: "fill", path_d: pathOrRule._d, rule: typeof rule === "string" ? rule : "nonzero" }), 0, 0);
+                } else {
+                    __borgor_canvas_op(nodeId, JSON.stringify({ op: "fill", rule: typeof pathOrRule === "string" ? pathOrRule : "nonzero" }), 0, 0);
+                }
+            },
+            stroke: function(path) {
+                if (path && typeof path === "object" && typeof path._d === "string") {
+                    __borgor_canvas_op(nodeId, JSON.stringify({ op: "stroke", path_d: path._d }), 0, 0);
+                } else {
+                    __borgor_canvas_op(nodeId, '{"op":"stroke"}', 0, 0);
+                }
+            },
             fillText: function(t, x, y) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "fillText", text: String(t), x: Number(x)||0, y: Number(y)||0 }), 0, 0); },
             createImageData: function(wOrImg, h) {
                 var w = (wOrImg && typeof wOrImg === "object") ? (Number(wOrImg.width) || 1) : (Number(wOrImg) || 1);
@@ -1212,8 +1526,21 @@
         this._targets = [];
         g.__borgor_mutation_observers.push(this);
     };
-    g.MutationObserver.prototype.observe = function(target) {
-        if (target && typeof target.__nodeId === "number") this._targets.push(target.__nodeId);
+    g.MutationObserver.prototype.observe = function(target, options) {
+        if (target && typeof target.__nodeId === "number") {
+            var opt = (options && typeof options === "object")
+                ? options
+                : { childList: true, attributes: true, characterData: true, subtree: true };
+            this._targets = this._targets.filter(function(t) { return t.id !== target.__nodeId; });
+            this._targets.push({
+                id: target.__nodeId,
+                childList: !!opt.childList,
+                attributes: opt.attributes !== undefined ? !!opt.attributes : !!opt.attributeFilter,
+                characterData: !!opt.characterData,
+                subtree: !!opt.subtree,
+                attributeFilter: Array.isArray(opt.attributeFilter) ? opt.attributeFilter : null
+            });
+        }
     };
     g.MutationObserver.prototype.disconnect = function() { this._targets = []; };
     g.MutationObserver.prototype.takeRecords = function() { return []; };
@@ -1221,14 +1548,55 @@
         if (!records || !records.length) return;
         for (const obs of g.__borgor_mutation_observers) {
             if (!obs._targets.length) continue;
-            const wrapped = records.map(r => ({
-                type: r.type,
-                target: wrapNode(r.target),
-                attributeName: r.attribute_name || null,
-                addedNodes: (r.added_nodes || []).map(wrapNode),
-                removedNodes: (r.removed_nodes || []).map(wrapNode),
-            }));
-            if (wrapped.length) obs._cb(wrapped, obs);
+            var matched = [];
+            for (var i = 0; i < records.length; i++) {
+                var r = records[i];
+                var ok = false;
+                for (var j = 0; j < obs._targets.length; j++) {
+                    var t = obs._targets[j];
+                    if (r.type === "attributes") {
+                        if (!t.attributes) continue;
+                        if (t.attributeFilter && t.attributeFilter.indexOf(r.attribute_name) === -1) continue;
+                    } else if (r.type === "childList") {
+                        if (!t.childList) continue;
+                    } else if (r.type === "characterData") {
+                        if (!t.characterData) continue;
+                    }
+                    if (r.target === t.id) {
+                        ok = true;
+                        break;
+                    }
+                    if (t.subtree) {
+                        var rNode = wrapNode(r.target);
+                        if (t.id === 0) {
+                            if (rNode && rNode.isConnected) {
+                                ok = true;
+                                break;
+                            }
+                        } else {
+                            var tNode = wrapNode(t.id);
+                            if (tNode && rNode && tNode.contains(rNode)) {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (ok) {
+                    matched.push({
+                        type: r.type,
+                        target: wrapNode(r.target),
+                        attributeName: r.attribute_name || null,
+                        addedNodes: (r.added_nodes || []).map(wrapNode),
+                        removedNodes: (r.removed_nodes || []).map(wrapNode),
+                    });
+                }
+            }
+            if (matched.length) {
+                try { obs._cb(matched, obs); } catch (e) {
+                    if (g.console && g.console.error) g.console.error("MutationObserver error:", e && e.message ? e.message : e);
+                }
+            }
         }
     };
 
@@ -1269,20 +1637,32 @@
         return first.indexOf("%") >= 0 ? (n / 100) * g.innerHeight : n;
     };
     g.IntersectionObserver.prototype._measure = function(target) {
-        var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : { top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 };
-        // Elements without a computed layout yet are reported as intersecting
-        // so lazy-render wrappers do not permanently hide fresh content.
-        var unlaid = rect.width === 0 && rect.height === 0;
+        var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : { x: 0, y: 0, top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 };
+        var sized = rect.width > 0 && rect.height > 0;
         var m = this._margin();
-        var visible = unlaid || (rect.bottom >= -m && rect.top <= g.innerHeight + m);
-        return { rect: rect, visible: visible };
+        var vw = g.innerWidth || 1280;
+        var vh = g.innerHeight || 800;
+        var visible = !sized || (rect.bottom >= -m && rect.top <= vh + m && rect.right >= -m && rect.left <= vw + m);
+        var interRect = rect;
+        if (sized && visible) {
+            var il = Math.max(rect.left, -m);
+            var it = Math.max(rect.top, -m);
+            var ir = Math.min(rect.right, vw + m);
+            var ib = Math.min(rect.bottom, vh + m);
+            var iw = Math.max(0, ir - il);
+            var ih = Math.max(0, ib - it);
+            interRect = { x: il, y: it, left: il, top: it, right: il + iw, bottom: it + ih, width: iw, height: ih };
+        } else if (!visible) {
+            interRect = { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        }
+        return { rect: rect, interRect: interRect, visible: visible, sized: sized };
     };
     g.IntersectionObserver.prototype._check = function(target, force) {
         var r = this._measure(target);
         var prev = this._state.get(target);
-        if (!force && prev === r.visible) return;
-        this._state.set(target, r.visible);
-        this._cb([{ target: target, isIntersecting: r.visible, intersectionRatio: r.visible ? 1.0 : 0.0, boundingClientRect: r.rect, intersectionRect: r.rect, rootBounds: null, time: g.performance ? g.performance.now() : 0 }], this);
+        if (!force && prev && prev.visible === r.visible && (prev.sized || !r.sized)) return;
+        this._state.set(target, { visible: r.visible, sized: r.sized });
+        this._cb([{ target: target, isIntersecting: r.visible, intersectionRatio: r.visible ? 1.0 : 0.0, boundingClientRect: r.rect, intersectionRect: r.interRect, rootBounds: { x: 0, y: 0, left: 0, top: 0, right: g.innerWidth || 1280, bottom: g.innerHeight || 800, width: g.innerWidth || 1280, height: g.innerHeight || 800 }, time: g.performance ? g.performance.now() : 0 }], this);
     };
     g.IntersectionObserver.prototype.observe = function(target) {
         if (!target || this._targets.indexOf(target) >= 0) return;
@@ -1303,6 +1683,7 @@
 
     const _customRegistry = Object.create(null);
     const _customWaiters = Object.create(null);
+    let _hasCustomElements = false;
     function upgradeElement(el, ctor) {
         if (el.__upgraded) return;
         el.__upgraded = true;
@@ -1311,7 +1692,7 @@
         try {
             new ctor();
         } catch (e) {
-            if (g.console && g.console.error) g.console.error("custom element upgrade failed:", e && (e.stack || e.message || e));
+            if (g.console && g.console.error) g.console.error("custom element upgrade failed:", e && e.message ? (e.name || "Error") + ": " + e.message + (e.stack ? "\n" + e.stack : "") : (e && e.stack ? e.stack : e));
         }
         g.__borgor_upgrading = null;
         var observed = ctor.observedAttributes;
@@ -1326,7 +1707,7 @@
         if (typeof el.connectedCallback === "function" && el.isConnected) {
             el.__connectedFired = true;
             try { el.connectedCallback(); } catch (e) {
-                if (g.console && g.console.error) g.console.error("connectedCallback failed:", e && (e.stack || e.message || e));
+                if (g.console && g.console.error) g.console.error("connectedCallback failed:", e && e.message ? (e.name || "Error") + ": " + e.message + (e.stack ? "\n" + e.stack : "") : (e && e.stack ? e.stack : e));
             }
         }
     }
@@ -1345,9 +1726,32 @@
         for (const k of Object.keys(_customRegistry)) if (_customRegistry[k] === ctor) return k;
         return null;
     };
+    function upgradeSubtree(root) {
+        if (!_hasCustomElements || !root) return;
+        var stack = [root];
+        while (stack.length > 0) {
+            var n = stack.pop();
+            if (!n) continue;
+            var nt = n.nodeType;
+            if (nt === 1) {
+                var tag = n.localName;
+                if (tag === "template") continue;
+                var kids = nativeChildrenOf(n);
+                if (tag && tag.indexOf("-") !== -1 && !n.__upgraded) {
+                    var ctor = _customRegistry[tag];
+                    if (ctor) upgradeElement(n, ctor);
+                }
+                for (var i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+            } else if (nt === 11 || nt === 9) {
+                var fkids = nativeChildrenOf(n);
+                for (var j = fkids.length - 1; j >= 0; j--) stack.push(fkids[j]);
+            }
+        }
+    }
     g.customElements = {
         define: function(name, ctor) {
             const key = String(name).toLowerCase();
+            _hasCustomElements = true;
             _customRegistry[key] = ctor;
             upgradeTag(key);
             const waiters = _customWaiters[key];
@@ -1357,6 +1761,7 @@
             }
         },
         get: function(name) { return _customRegistry[String(name).toLowerCase()]; },
+        upgrade: function(root) { upgradeSubtree(root); },
         whenDefined: function(name) {
             const key = String(name).toLowerCase();
             if (_customRegistry[key]) return Promise.resolve(_customRegistry[key]);
@@ -1414,18 +1819,43 @@
     Node.COMMENT_NODE = 8;
     Node.DOCUMENT_NODE = 9;
     Node.DOCUMENT_FRAGMENT_NODE = 11;
+    Node.prototype.ELEMENT_NODE = 1;
+    Node.prototype.TEXT_NODE = 3;
+    Node.prototype.COMMENT_NODE = 8;
+    Node.prototype.DOCUMENT_NODE = 9;
+    Node.prototype.DOCUMENT_FRAGMENT_NODE = 11;
 
     function CharacterData() {}
     CharacterData.prototype = Object.create(Node.prototype);
     CharacterData.prototype.constructor = CharacterData;
-    function Text() {}
+    function Text(data) {
+        if (g.document && typeof g.document.createTextNode === "function") {
+            return g.document.createTextNode(data == null ? "" : String(data));
+        }
+        this.__nodeType = 3;
+        this.__nodeName = "#text";
+    }
     Text.prototype = Object.create(CharacterData.prototype);
     Text.prototype.constructor = Text;
-    function Comment() {}
+    function Comment(data) {
+        if (g.document && typeof g.document.createComment === "function") {
+            return g.document.createComment(data == null ? "" : String(data));
+        }
+        this.__isComment = true;
+        this.__nodeType = 8;
+        this.__nodeName = "#comment";
+    }
     Comment.prototype = Object.create(CharacterData.prototype);
     Comment.prototype.constructor = Comment;
 
-    function DocumentFragment() {}
+    function DocumentFragment() {
+        if (g.document && typeof g.document.createDocumentFragment === "function") {
+            return g.document.createDocumentFragment();
+        }
+        this.__isFragment = true;
+        this.__nodeType = 11;
+        this.__nodeName = "#document-fragment";
+    }
     DocumentFragment.prototype = Object.create(Node.prototype);
     DocumentFragment.prototype.constructor = DocumentFragment;
 
@@ -1498,44 +1928,119 @@
         return s.replace(/[A-Z]/g, function(m) { return "-" + m.toLowerCase(); }).toLowerCase();
     }
 
+    g.DOMStringMap = g.DOMStringMap || function DOMStringMap() {};
+    g.DOMTokenList = g.DOMTokenList || function DOMTokenList() {};
+    g.NamedNodeMap = g.NamedNodeMap || function NamedNodeMap() {};
+    g.NodeList = g.NodeList || function NodeList() {};
+    g.HTMLCollection = g.HTMLCollection || function HTMLCollection() {};
+    g.CSSStyleDeclaration = g.CSSStyleDeclaration || function CSSStyleDeclaration() {};
+    g.CSSRule = g.CSSRule || function CSSRule() {};
+    var _cssRuleConsts = {
+        STYLE_RULE: 1,
+        CHARSET_RULE: 2,
+        IMPORT_RULE: 3,
+        MEDIA_RULE: 4,
+        FONT_FACE_RULE: 5,
+        PAGE_RULE: 6,
+        KEYFRAMES_RULE: 7,
+        KEYFRAME_RULE: 8,
+        NAMESPACE_RULE: 10,
+        SUPPORTS_RULE: 12
+    };
+    Object.assign(g.CSSRule, _cssRuleConsts);
+    Object.assign(g.CSSRule.prototype, _cssRuleConsts);
+    g.CSSStyleRule = function CSSStyleRule() {};
+    g.CSSStyleRule.prototype = Object.create(g.CSSRule.prototype);
+    g.CSSStyleRule.prototype.constructor = g.CSSStyleRule;
+    g.CSSGroupingRule = function CSSGroupingRule() {};
+    g.CSSGroupingRule.prototype = Object.create(g.CSSRule.prototype);
+    g.CSSGroupingRule.prototype.constructor = g.CSSGroupingRule;
+    g.CSSMediaRule = function CSSMediaRule() {};
+    g.CSSMediaRule.prototype = Object.create(g.CSSGroupingRule.prototype);
+    g.CSSMediaRule.prototype.constructor = g.CSSMediaRule;
+    g.CSSSupportsRule = function CSSSupportsRule() {};
+    g.CSSSupportsRule.prototype = Object.create(g.CSSGroupingRule.prototype);
+    g.CSSSupportsRule.prototype.constructor = g.CSSSupportsRule;
+    g.CSSFontFaceRule = function CSSFontFaceRule() {};
+    g.CSSFontFaceRule.prototype = Object.create(g.CSSRule.prototype);
+    g.CSSFontFaceRule.prototype.constructor = g.CSSFontFaceRule;
+    g.CSSKeyframesRule = function CSSKeyframesRule() {};
+    g.CSSKeyframesRule.prototype = Object.create(g.CSSRule.prototype);
+    g.CSSKeyframesRule.prototype.constructor = g.CSSKeyframesRule;
+    g.CSSKeyframeRule = function CSSKeyframeRule() {};
+    g.CSSKeyframeRule.prototype = Object.create(g.CSSRule.prototype);
+    g.CSSKeyframeRule.prototype.constructor = g.CSSKeyframeRule;
+    g.CSSImportRule = function CSSImportRule() {};
+    g.CSSImportRule.prototype = Object.create(g.CSSRule.prototype);
+    g.CSSImportRule.prototype.constructor = g.CSSImportRule;
+    g.CSSPageRule = function CSSPageRule() {};
+    g.CSSPageRule.prototype = Object.create(g.CSSRule.prototype);
+    g.CSSPageRule.prototype.constructor = g.CSSPageRule;
+    g.StyleSheet = g.StyleSheet || function StyleSheet() {};
+    g.StyleSheetList = g.StyleSheetList || function StyleSheetList() {};
+
     function BorgorElement(nodeId) {
         this.__nodeId = nodeId;
         this.__listeners = Object.create(null);
-        this.shadowRoot = null;
         var self = this;
-        this.classList = {
-            add: function() {
-                var cur = (__borgor_get_attr(self.__nodeId, "class") || "").split(/\s+/).filter(Boolean);
-                for (var i = 0; i < arguments.length; i++) {
-                    if (cur.indexOf(arguments[i]) === -1) cur.push(arguments[i]);
-                }
-                __borgor_set_attr(self.__nodeId, "class", cur.join(" "));
-            },
-            remove: function() {
-                var cur = (__borgor_get_attr(self.__nodeId, "class") || "").split(/\s+/).filter(Boolean);
-                for (var i = 0; i < arguments.length; i++) {
-                    cur = cur.filter(function(c) { return c !== arguments[i]; });
-                }
-                __borgor_set_attr(self.__nodeId, "class", cur.join(" "));
-            },
-            contains: function(cls) {
-                var cur = (__borgor_get_attr(self.__nodeId, "class") || "").split(/\s+/).filter(Boolean);
-                return cur.indexOf(cls) !== -1;
-            },
-            toggle: function(cls, force) {
-                if (force === true) { this.add(cls); return true; }
-                if (force === false) { this.remove(cls); return false; }
-                if (this.contains(cls)) { this.remove(cls); return false; }
-                this.add(cls); return true;
-            },
-            replace: function(oldCls, newCls) {
-                if (!this.contains(oldCls)) return false;
-                this.remove(oldCls);
-                this.add(newCls);
-                return true;
+        function getClasses() {
+            return (__borgor_get_attr(self.__nodeId, "class") || "").split(/\s+/).filter(Boolean);
+        }
+        this.classList = Object.create(g.DOMTokenList.prototype);
+        Object.defineProperties(this.classList, {
+            length: { get: function() { return getClasses().length; }, configurable: true },
+            value: {
+                get: function() { return __borgor_get_attr(self.__nodeId, "class") || ""; },
+                set: function(v) { __borgor_set_attr(self.__nodeId, "class", v == null ? "" : String(v)); },
+                configurable: true
             }
+        });
+        this.classList.add = function() {
+            var cur = getClasses();
+            for (var i = 0; i < arguments.length; i++) {
+                var tok = String(arguments[i]);
+                if (tok && cur.indexOf(tok) === -1) cur.push(tok);
+            }
+            __borgor_set_attr(self.__nodeId, "class", cur.join(" "));
         };
-        this.dataset = new Proxy({}, {
+        this.classList.remove = function() {
+            var cur = getClasses();
+            for (var i = 0; i < arguments.length; i++) {
+                var tok = String(arguments[i]);
+                cur = cur.filter(function(c) { return c !== tok; });
+            }
+            __borgor_set_attr(self.__nodeId, "class", cur.join(" "));
+        };
+        this.classList.contains = function(cls) {
+            return getClasses().indexOf(String(cls)) !== -1;
+        };
+        this.classList.toggle = function(cls, force) {
+            if (force === true) { this.add(cls); return true; }
+            if (force === false) { this.remove(cls); return false; }
+            if (this.contains(cls)) { this.remove(cls); return false; }
+            this.add(cls); return true;
+        };
+        this.classList.replace = function(oldCls, newCls) {
+            if (!this.contains(oldCls)) return false;
+            this.remove(oldCls);
+            this.add(newCls);
+            return true;
+        };
+        this.classList.item = function(i) {
+            var cur = getClasses();
+            return i >= 0 && i < cur.length ? cur[i] : null;
+        };
+        this.classList.forEach = function(cb, thisArg) {
+            var cur = getClasses();
+            for (var i = 0; i < cur.length; i++) cb.call(thisArg, cur[i], i, this);
+        };
+        this.classList.values = function() { return getClasses()[Symbol.iterator](); };
+        this.classList.keys = function() { return getClasses().keys(); };
+        this.classList.entries = function() { return getClasses().entries(); };
+        this.classList.toString = function() { return __borgor_get_attr(self.__nodeId, "class") || ""; };
+        this.classList.supports = function() { return false; };
+        this.classList[Symbol.iterator] = function() { return getClasses()[Symbol.iterator](); };
+        this.dataset = new Proxy(Object.create(g.DOMStringMap.prototype), {
             get: function(_t, prop) {
                 if (typeof prop === "symbol") return undefined;
                 const attr = "data-" + String(prop).replace(/[A-Z]/g, function(m) { return "-" + m.toLowerCase(); });
@@ -1641,6 +2146,7 @@
         if (!ev) return true;
         if (this === g) {
             if (!ev.target) ev.target = g;
+            if (!ev._composedPath) ev._composedPath = [g];
             ev.currentTarget = g;
             var wlist = (g.__borgor_listeners[ev.type] || []).slice();
             for (var wi = 0; wi < wlist.length; wi++) {
@@ -1649,8 +2155,11 @@
             }
             return !ev.defaultPrevented;
         }
-        if (typeof this.__nodeId !== "number") {
+        if (typeof this.__nodeId !== "number" || this === g.document) {
             if (!ev.target) ev.target = this;
+            if (!ev._composedPath) {
+                ev._composedPath = this === g.document ? [g.document, g] : [this];
+            }
             ev.currentTarget = this;
             var h = this["on" + ev.type];
             if (typeof h === "function") h.call(this, ev);
@@ -1665,9 +2174,10 @@
             return !ev.defaultPrevented;
         }
         ev.target = this;
-        const chainIds = (__borgor_ancestor_chain(this.__nodeId) || "").split(",").filter(Boolean).map(Number);
+        const chainIds = (__borgor_ancestor_chain(this.__nodeId) || "").split(",").filter(Boolean).map(Number).filter(function(id) { return id !== 0; });
         const path = chainIds.map(wrapNode).filter(Boolean);
         if (!path.length) path.push(this);
+        ev._composedPath = path.slice().reverse().concat([g.document, g]);
 
         ev.eventPhase = 1;
         for (let i = 0; i < path.length - 1 && !ev.cancelBubble; i++) {
@@ -1716,7 +2226,8 @@
         get: function() {
             if (this.__isComment) return 8;
             if (this.__isFragment) return 11;
-            return typeof this.__nodeId === "number" ? nodeInfo(this.__nodeId).nodeType : 9;
+            if (this.__nodeType !== undefined) return this.__nodeType;
+            return typeof this.__nodeId === "number" ? (this.__nodeType = nodeInfo(this.__nodeId).nodeType) : 9;
         }
     });
     Object.defineProperty(Node.prototype, "nodeName", {
@@ -1724,7 +2235,8 @@
         get: function() {
             if (this.__isComment) return "#comment";
             if (this.__isFragment) return "#document-fragment";
-            return typeof this.__nodeId === "number" ? nodeInfo(this.__nodeId).nodeName : "#document";
+            if (this.__nodeName !== undefined) return this.__nodeName;
+            return typeof this.__nodeId === "number" ? (this.__nodeName = nodeInfo(this.__nodeId).nodeName) : "#document";
         }
     });
     Object.defineProperty(Node.prototype, "parentNode", { configurable: true, get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_parent_node(this.__nodeId)) : null; } });
@@ -1738,21 +2250,30 @@
     Object.defineProperty(Node.prototype, "isConnected", {
         configurable: true,
         get: function() {
-            if (typeof this.__nodeId !== "number") return this === g.document;
+            if (typeof this.__nodeId !== "number") {
+                if (this === g.document) return true;
+                if (this && this.host) return !!this.host.isConnected;
+                return false;
+            }
             const chain = (__borgor_ancestor_chain(this.__nodeId) || "").split(",").filter(Boolean).map(Number);
-            return chain.length > 0 && chain[0] === 0;
+            if (chain.length === 0) return false;
+            if (chain[0] === 0) return true;
+            var rootNode = wrapNode(chain[0]);
+            if (rootNode && rootNode.host) return !!rootNode.host.isConnected;
+            return false;
         }
     });
+    function nativeChildNodesOf(node) {
+        if (!node || typeof node.__nodeId !== "number") return [];
+        var raw = __borgor_children(node.__nodeId);
+        return raw ? raw.split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); }) : [];
+    }
     Object.defineProperty(Node.prototype, "childNodes", {
         configurable: true,
-        get: function() {
-            if (typeof this.__nodeId !== "number") return [];
-            const raw = __borgor_children(this.__nodeId);
-            return raw ? raw.split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); }) : [];
-        }
+        get: function() { return nativeChildNodesOf(this); }
     });
-    Object.defineProperty(Node.prototype, "firstChild", { configurable: true, get: function() { const c = this.childNodes; return c.length ? c[0] : null; } });
-    Object.defineProperty(Node.prototype, "lastChild", { configurable: true, get: function() { const c = this.childNodes; return c.length ? c[c.length - 1] : null; } });
+    Object.defineProperty(Node.prototype, "firstChild", { configurable: true, get: function() { const c = nativeChildNodesOf(this); return c.length ? c[0] : null; } });
+    Object.defineProperty(Node.prototype, "lastChild", { configurable: true, get: function() { const c = nativeChildNodesOf(this); return c.length ? c[c.length - 1] : null; } });
     Object.defineProperty(Node.prototype, "previousSibling", { configurable: true, get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_sibling(this.__nodeId, -1)) : null; } });
     Object.defineProperty(Node.prototype, "nextSibling", { configurable: true, get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_sibling(this.__nodeId, 1)) : null; } });
     Object.defineProperty(Node.prototype, "textContent", {
@@ -1774,18 +2295,40 @@
         configurable: true,
         get: function() { return __borgor_get_text(this.__nodeId).length; }
     });
-    function fireConnected(n) {
-        if (n && n.__upgraded && !n.__connectedFired && typeof n.connectedCallback === "function" && n.isConnected) {
-            n.__connectedFired = true;
-            try { n.connectedCallback(); } catch (e) {
-                if (g.console && g.console.error) g.console.error("connectedCallback failed:", e && (e.stack || e.message || e));
+    function fireConnected(rootNode) {
+        if (!_hasCustomElements || !rootNode || rootNode.nodeType !== 1 || !rootNode.isConnected) return;
+        var stack = [rootNode];
+        while (stack.length > 0) {
+            var n = stack.pop();
+            if (!n || n.nodeType !== 1 || n.__connectedVisited) continue;
+            var tag = n.localName;
+            if (tag === "template") continue;
+            n.__connectedVisited = true;
+            // Snapshot pre-existing children BEFORE upgrade/connectedCallback, because
+            // any nodes appended inside connectedCallback are handled by appendChild.
+            var kids = nativeChildrenOf(n);
+            if (tag && tag.indexOf("-") !== -1 && !n.__upgraded) {
+                var ctor = _customRegistry[tag];
+                if (ctor) upgradeElement(n, ctor);
+            } else if (n.__upgraded && !n.__connectedFired && typeof n.connectedCallback === "function") {
+                n.__connectedFired = true;
+                try { n.connectedCallback(); } catch (e) {
+                    if (g.console && g.console.error) g.console.error("connectedCallback failed:", e && e.message ? (e.name || "Error") + ": " + e.message + (e.stack ? "\n" + e.stack : "") : (e && e.stack ? e.stack : e));
+                }
+            }
+            for (var i = kids.length - 1; i >= 0; i--) {
+                if (kids[i] && !kids[i].__connectedVisited) stack.push(kids[i]);
             }
         }
     }
     Node.prototype.appendChild = function(child) {
         if (child && typeof child.__nodeId === "number") {
             if (child.__isFragment) {
-                for (const c of child.childNodes) { __borgor_append_child(this.__nodeId, c.__nodeId); fireConnected(c); }
+                var kids = nativeChildNodesOf(child);
+                for (var i = 0; i < kids.length; i++) {
+                    __borgor_append_child(this.__nodeId, kids[i].__nodeId);
+                    fireConnected(kids[i]);
+                }
             } else {
                 __borgor_append_child(this.__nodeId, child.__nodeId);
                 fireConnected(child);
@@ -1797,7 +2340,11 @@
         if (newNode && typeof newNode.__nodeId === "number") {
             const refId = refNode && typeof refNode.__nodeId === "number" ? refNode.__nodeId : -1;
             if (newNode.__isFragment) {
-                for (const c of newNode.childNodes) { __borgor_insert_before(this.__nodeId, c.__nodeId, refId); fireConnected(c); }
+                var kids = nativeChildNodesOf(newNode);
+                for (var i = 0; i < kids.length; i++) {
+                    __borgor_insert_before(this.__nodeId, kids[i].__nodeId, refId);
+                    fireConnected(kids[i]);
+                }
             } else {
                 __borgor_insert_before(this.__nodeId, newNode.__nodeId, refId);
                 fireConnected(newNode);
@@ -1811,40 +2358,113 @@
         return oldNode;
     };
     Node.prototype.cloneNode = function(deep) {
-        return typeof this.__nodeId === "number" ? wrapNode(__borgor_clone_node(this.__nodeId, !!deep)) : null;
+        if (typeof this.__nodeId !== "number") return null;
+        var cloned = wrapNode(__borgor_clone_node(this.__nodeId, !!deep));
+        if (cloned && this.tagName === "TEMPLATE" && deep && this.__templateContent) {
+            cloned.__templateContent = this.__templateContent.cloneNode(true);
+        }
+        return cloned;
     };
     Node.prototype.removeChild = function(child) {
-        if (child && typeof child.__nodeId === "number") __borgor_remove_child(this.__nodeId, child.__nodeId);
+        if (child && typeof child.__nodeId === "number") {
+            child.__connectedVisited = false;
+            __borgor_remove_child(this.__nodeId, child.__nodeId);
+        }
         return child;
     };
     Node.prototype.hasChildNodes = function() { return this.childNodes.length > 0; };
+    Node.DOCUMENT_POSITION_DISCONNECTED = 1;
+    Node.DOCUMENT_POSITION_PRECEDING = 2;
+    Node.DOCUMENT_POSITION_FOLLOWING = 4;
+    Node.DOCUMENT_POSITION_CONTAINS = 8;
+    Node.DOCUMENT_POSITION_CONTAINED_BY = 16;
+    Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
+    Node.prototype.DOCUMENT_POSITION_DISCONNECTED = 1;
+    Node.prototype.DOCUMENT_POSITION_PRECEDING = 2;
+    Node.prototype.DOCUMENT_POSITION_FOLLOWING = 4;
+    Node.prototype.DOCUMENT_POSITION_CONTAINS = 8;
+    Node.prototype.DOCUMENT_POSITION_CONTAINED_BY = 16;
+    Node.prototype.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
     Node.prototype.contains = function(other) {
         if (!other || typeof other.__nodeId !== "number" || typeof this.__nodeId !== "number") return false;
         const chain = (__borgor_ancestor_chain(other.__nodeId) || "").split(",").filter(Boolean).map(Number);
         return chain.indexOf(this.__nodeId) !== -1;
     };
+    Node.prototype.compareDocumentPosition = function(other) {
+        if (this === other) return 0;
+        if (!other || typeof other.__nodeId !== "number" || typeof this.__nodeId !== "number") {
+            return 1 | 32;
+        }
+        var c1 = (__borgor_ancestor_chain(this.__nodeId) || "").split(",").filter(Boolean).map(Number);
+        var c2 = (__borgor_ancestor_chain(other.__nodeId) || "").split(",").filter(Boolean).map(Number);
+        if (!c1.length || !c2.length || c1[0] !== c2[0]) return 1 | 32;
+        if (c2.indexOf(this.__nodeId) !== -1) return 16 | 4; // CONTAINED_BY | FOLLOWING
+        if (c1.indexOf(other.__nodeId) !== -1) return 8 | 2; // CONTAINS | PRECEDING
+        var i = 0;
+        while (i < c1.length && i < c2.length && c1[i] === c2[i]) i++;
+        if (i === 0) return 1 | 32;
+        var parentId = c1[i - 1];
+        var sibs = (__borgor_children(parentId) || "").split(",").filter(Boolean).map(Number);
+        var idx1 = sibs.indexOf(c1[i]);
+        var idx2 = sibs.indexOf(c2[i]);
+        if (idx1 >= 0 && idx2 >= 0) return idx1 < idx2 ? 4 : 2;
+        return this.__nodeId < other.__nodeId ? 4 : 2;
+    };
     Node.prototype.getRootNode = function() {
-        return this.shadowRoot || g.document;
+        var cur = this;
+        while (cur && cur.parentNode) cur = cur.parentNode;
+        if (cur && cur.nodeType === 1 && cur.tagName === "HTML") return g.document;
+        return cur || g.document;
     };
 
     // Element + DocumentFragment shared query/children methods
+    function nativeChildrenOf(node) {
+        if (!node || typeof node.__nodeId !== "number") return [];
+        var raw = __borgor_children(node.__nodeId);
+        if (!raw) return [];
+        var ids = raw.split(",");
+        var out = [];
+        for (var i = 0; i < ids.length; i++) {
+            if (!ids[i]) continue;
+            var w = wrapNode(Number(ids[i]));
+            if (w && w.nodeType === 1) out.push(w);
+        }
+        return out;
+    }
     function installContainerMethods(proto) {
         Object.defineProperty(proto, "children", {
-            get: function() { return this.childNodes.filter(function(n) { return n && n.nodeType === 1; }); }
+            configurable: true,
+            get: function() { return nativeChildrenOf(this); }
         });
-        Object.defineProperty(proto, "firstElementChild", { get: function() { const c = this.children; return c.length ? c[0] : null; } });
-        Object.defineProperty(proto, "lastElementChild", { get: function() { const c = this.children; return c.length ? c[c.length - 1] : null; } });
-        Object.defineProperty(proto, "childElementCount", { get: function() { return this.children.length; } });
+        Object.defineProperty(proto, "firstElementChild", {
+            configurable: true,
+            get: function() { const c = nativeChildrenOf(this); return c.length ? c[0] : null; }
+        });
+        Object.defineProperty(proto, "lastElementChild", {
+            configurable: true,
+            get: function() { const c = nativeChildrenOf(this); return c.length ? c[c.length - 1] : null; }
+        });
+        Object.defineProperty(proto, "childElementCount", {
+            configurable: true,
+            get: function() { return nativeChildrenOf(this).length; }
+        });
         proto.querySelector = function(sel) {
-            const matches = this.querySelectorAll(sel);
-            return matches.length ? matches[0] : null;
+            if (!this || typeof this.__nodeId !== "number") return null;
+            var raw = __borgor_query_within(this.__nodeId, String(sel));
+            if (!raw) return null;
+            var comma = raw.indexOf(",");
+            return wrapNode(Number(comma >= 0 ? raw.slice(0, comma) : raw));
         };
         proto.querySelectorAll = function(sel) {
-            if (typeof this.__nodeId !== "number") return [];
+            if (!this || typeof this.__nodeId !== "number") return [];
             return __borgor_query_within(this.__nodeId, String(sel)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); });
         };
         proto.getElementById = function(id) {
-            return this.querySelector("#" + String(id));
+            if (!this || typeof this.__nodeId !== "number") return null;
+            var raw = __borgor_query_within(this.__nodeId, "#" + String(id));
+            if (!raw) return null;
+            var comma = raw.indexOf(",");
+            return wrapNode(Number(comma >= 0 ? raw.slice(0, comma) : raw));
         };
         proto.append = function() {
             for (var i = 0; i < arguments.length; i++) {
@@ -1877,8 +2497,8 @@
     ShadowRoot.prototype.adoptedStyleSheets = [];
 
     // Element properties & methods
-    Object.defineProperty(Element.prototype, "tagName", { configurable: true, get: function() { return nodeInfo(this.__nodeId).tagName; } });
-    Object.defineProperty(Element.prototype, "localName", { configurable: true, get: function() { return nodeInfo(this.__nodeId).tagName.toLowerCase(); } });
+    Object.defineProperty(Element.prototype, "tagName", { configurable: true, get: function() { return this.__tagName !== undefined ? this.__tagName : (this.__tagName = nodeInfo(this.__nodeId).tagName); } });
+    Object.defineProperty(Element.prototype, "localName", { configurable: true, get: function() { return this.__localName !== undefined ? this.__localName : (this.__localName = this.tagName.toLowerCase()); } });
     Object.defineProperty(Element.prototype, "nextElementSibling", {
         configurable: true,
         get: function() {
@@ -1897,8 +2517,22 @@
     });
     Object.defineProperty(Element.prototype, "innerHTML", {
         configurable: true,
-        get: function() { return __borgor_get_inner_html(this.__nodeId); },
-        set: function(v) { __borgor_set_html(this.__nodeId, v == null ? "" : String(v)); }
+        get: function() {
+            if (this.tagName === "TEMPLATE") return __borgor_get_inner_html(this.content.__nodeId);
+            return __borgor_get_inner_html(this.__nodeId);
+        },
+        set: function(v) {
+            var html = v == null ? "" : String(v);
+            if (this.tagName === "TEMPLATE") {
+                __borgor_set_html(this.content.__nodeId, html);
+                return;
+            }
+            __borgor_set_html(this.__nodeId, html);
+            if (_hasCustomElements && this.isConnected) {
+                var kids = this.children;
+                for (var i = 0; i < kids.length; i++) fireConnected(kids[i]);
+            }
+        }
     });
     Object.defineProperty(Element.prototype, "outerHTML", {
         configurable: true,
@@ -1917,25 +2551,123 @@
     Object.defineProperty(Element.prototype, "attributes", {
         configurable: true,
         get: function() {
-            try {
-                var obj = JSON.parse(__borgor_list_attrs(this.__nodeId));
-                var arr = [];
-                for (var k in obj) {
-                    if (Object.prototype.hasOwnProperty.call(obj, k)) {
-                        arr.push({ name: k, value: obj[k] });
+            if (this.__attrsProxy) return this.__attrsProxy;
+            var el = this;
+            function readAttrs() {
+                try {
+                    var pairs = JSON.parse(__borgor_list_attrs(el.__nodeId));
+                    var arr = [];
+                    if (Array.isArray(pairs)) {
+                        for (var i = 0; i < pairs.length; i++) {
+                            arr.push({ name: pairs[i][0], localName: pairs[i][0], value: pairs[i][1], ownerElement: el });
+                        }
                     }
+                    return arr;
+                } catch (_e) { return []; }
+            }
+            var target = {};
+            this.__attrsProxy = new Proxy(target, {
+                get: function(_t, prop) {
+                    if (prop === "length") return readAttrs().length;
+                    if (prop === "item") return function(i) { var a = readAttrs(); return i >= 0 && i < a.length ? a[i] : null; };
+                    if (prop === "getNamedItem") return function(n) {
+                        var low = String(n).toLowerCase();
+                        var a = readAttrs();
+                        for (var i = 0; i < a.length; i++) if (a[i].name.toLowerCase() === low) return a[i];
+                        return null;
+                    };
+                    if (prop === "removeNamedItem") return function(n) {
+                        var v = __borgor_get_attr(el.__nodeId, String(n));
+                        __borgor_remove_attr(el.__nodeId, String(n));
+                        return { name: String(n), value: v || "" };
+                    };
+                    if (prop === "setNamedItem") return function(attr) {
+                        if (attr && attr.name != null) __borgor_set_attr(el.__nodeId, String(attr.name), String(attr.value || ""));
+                        return attr;
+                    };
+                    if (prop === Symbol.iterator) return function() { return readAttrs()[Symbol.iterator](); };
+                    if (typeof prop === "string") {
+                        var idx = Number(prop);
+                        if (idx >= 0 && String(idx) === prop) {
+                            var a = readAttrs();
+                            return idx < a.length ? a[idx] : undefined;
+                        }
+                        if (prop === "map" || prop === "forEach" || prop === "filter" || prop === "slice") {
+                            return function() { return Array.prototype[prop].apply(readAttrs(), arguments); };
+                        }
+                        var a2 = readAttrs();
+                        var low2 = prop.toLowerCase();
+                        for (var j = 0; j < a2.length; j++) if (a2[j].name.toLowerCase() === low2) return a2[j];
+                    }
+                    return undefined;
+                },
+                has: function(_t, prop) {
+                    if (prop === "length") return true;
+                    var a = readAttrs();
+                    if (typeof prop === "string") {
+                        var idx = Number(prop);
+                        if (idx >= 0 && String(idx) === prop) return idx < a.length;
+                        var low = prop.toLowerCase();
+                        for (var i = 0; i < a.length; i++) if (a[i].name.toLowerCase() === low) return true;
+                    }
+                    return false;
+                },
+                ownKeys: function() {
+                    var a = readAttrs();
+                    var keys = [];
+                    for (var i = 0; i < a.length; i++) keys.push(String(i));
+                    return keys;
+                },
+                getOwnPropertyDescriptor: function(_t, prop) {
+                    var a = readAttrs();
+                    var idx = Number(prop);
+                    if (idx >= 0 && String(idx) === prop && idx < a.length) {
+                        return { configurable: true, enumerable: true, value: a[idx] };
+                    }
+                    return undefined;
                 }
-                return arr;
-            } catch (_e) { return []; }
+            });
+            return this.__attrsProxy;
         }
     });
     Element.prototype.getAttributeNames = function() {
         return this.attributes.map(function(a) { return a.name; });
     };
     Element.prototype.getAttribute = function(k) { return __borgor_get_attr(this.__nodeId, String(k)); };
-    Element.prototype.setAttribute = function(k, v) { __borgor_set_attr(this.__nodeId, String(k), String(v)); };
-    Element.prototype.removeAttribute = function(k) { __borgor_remove_attr(this.__nodeId, String(k)); };
+    function _scheduleImgLoad(imgEl, val) {
+        imgEl.__loadPending = true;
+        g.setTimeout(function() {
+            if (imgEl.getAttribute("src") === val) {
+                imgEl.__loadPending = false;
+                imgEl.__loadedSrc = val;
+                imgEl.dispatchEvent(new g.Event("load", { bubbles: false, cancelable: false }));
+            }
+        }, 0);
+    }
+    Element.prototype.setAttribute = function(k, v) {
+        var key = String(k);
+        var val = String(v);
+        var isImgSrc = this.tagName === "IMG" && key.toLowerCase() === "src";
+        var prev = isImgSrc ? __borgor_get_attr(this.__nodeId, "src") : null;
+        __borgor_set_attr(this.__nodeId, key, val);
+        if (isImgSrc && val.trim() && val !== prev) {
+            _scheduleImgLoad(this, val);
+        }
+    };
+    Element.prototype.removeAttribute = function(k) {
+        var key = String(k);
+        if (this.tagName === "IMG" && key.toLowerCase() === "src") {
+            this.__loadPending = false;
+            this.__loadedSrc = null;
+        }
+        __borgor_remove_attr(this.__nodeId, key);
+    };
     Element.prototype.hasAttribute = function(k) { return __borgor_get_attr(this.__nodeId, String(k)) !== null; };
+    Element.prototype.hasAttributes = function() { return this.attributes.length > 0; };
+    Element.prototype.getAttributeNS = function(_ns, k) { return this.getAttribute(k); };
+    Element.prototype.setAttributeNS = function(_ns, k, v) { this.setAttribute(k, v); };
+    Element.prototype.removeAttributeNS = function(_ns, k) { this.removeAttribute(k); };
+    Element.prototype.hasAttributeNS = function(_ns, k) { return this.hasAttribute(k); };
     Element.prototype.toggleAttribute = function(k, force) {
         var has = this.hasAttribute(k);
         if (force === true || (!has && force !== false)) { this.setAttribute(k, ""); return true; }
@@ -2025,16 +2757,20 @@
         const r = this.getBoundingClientRect();
         __borgor_scroll_to(0, Math.max(0, r.top));
     };
+    Object.defineProperty(Element.prototype, "shadowRoot", {
+        configurable: true,
+        get: function() { return this.__shadowRoot || null; }
+    });
     Element.prototype.attachShadow = function(opts) {
-        if (!this.shadowRoot) {
+        if (!this.__shadowRoot) {
             const root = wrapNode(__borgor_create_element("shadow-root"));
             Object.setPrototypeOf(root, ShadowRoot.prototype);
             root.mode = (opts && opts.mode) || "open";
             root.adoptedStyleSheets = [];
-            this.shadowRoot = root;
+            this.__shadowRoot = root;
             __borgor_append_child(this.__nodeId, root.__nodeId);
         }
-        return this.shadowRoot;
+        return this.__shadowRoot;
     };
     Element.prototype.animate = function(keyframes, options) {
         var dur = typeof options === "number" ? options : (options && typeof options.duration === "number" ? options.duration : 0);
@@ -2157,12 +2893,24 @@
     Object.defineProperty(HTMLElement.prototype, "width", {
         configurable: true,
         get: function() { const v = __borgor_get_attr(this.__nodeId, "width"); return v ? Number(v) : 300; },
-        set: function(v) { __borgor_set_attr(this.__nodeId, "width", String(v)); }
+        set: function(v) {
+            var n = Math.max(0, Math.floor(Number(v) || 0));
+            __borgor_set_attr(this.__nodeId, "width", String(n));
+            if (this.tagName === "CANVAS" && n > 0) {
+                __borgor_canvas_op(this.__nodeId, '{"op":"resize"}', n, this.height || 150);
+            }
+        }
     });
     Object.defineProperty(HTMLElement.prototype, "height", {
         configurable: true,
         get: function() { const v = __borgor_get_attr(this.__nodeId, "height"); return v ? Number(v) : 150; },
-        set: function(v) { __borgor_set_attr(this.__nodeId, "height", String(v)); }
+        set: function(v) {
+            var n = Math.max(0, Math.floor(Number(v) || 0));
+            __borgor_set_attr(this.__nodeId, "height", String(n));
+            if (this.tagName === "CANVAS" && n > 0) {
+                __borgor_canvas_op(this.__nodeId, '{"op":"resize"}', this.width || 300, n);
+            }
+        }
     });
     ["src", "href"].forEach(function(attrName) {
         Object.defineProperty(HTMLElement.prototype, attrName, {
@@ -2213,16 +2961,53 @@
         get: function() { var v = __borgor_get_attr(this.__nodeId, "tabindex"); return v != null ? Number(v) : -1; },
         set: function(v) { __borgor_set_attr(this.__nodeId, "tabindex", String(v)); }
     });
+    ["pathname", "search", "hash", "host", "hostname", "protocol", "port", "origin"].forEach(function(prop) {
+        Object.defineProperty(HTMLElement.prototype, prop, {
+            configurable: true,
+            get: function() {
+                if (this.tagName === "A" || this.tagName === "AREA") {
+                    var raw = __borgor_get_attr(this.__nodeId, "href");
+                    if (raw == null) return "";
+                    try {
+                        var u = new g.URL(raw, g.location ? g.location.href : "about:blank");
+                        return u[prop] || "";
+                    } catch (_e) {
+                        return "";
+                    }
+                }
+                return this["__own_" + prop];
+            },
+            set: function(v) {
+                if (this.tagName === "A" || this.tagName === "AREA") {
+                    try {
+                        var raw = __borgor_get_attr(this.__nodeId, "href") || g.location.href;
+                        var u = new g.URL(raw, g.location ? g.location.href : "about:blank");
+                        u[prop] = String(v);
+                        __borgor_set_attr(this.__nodeId, "href", u.href);
+                        return;
+                    } catch (_e) {}
+                }
+                this["__own_" + prop] = v;
+            }
+        });
+    });
     Object.defineProperty(HTMLElement.prototype, "content", {
         configurable: true,
         get: function() {
             if (this.tagName === "TEMPLATE") {
-                var frag = g.document.createDocumentFragment();
-                var kids = this.childNodes;
-                for (var i = 0; i < kids.length; i++) __borgor_append_child(frag.__nodeId, kids[i].__nodeId);
-                return frag;
+                if (!this.__templateContent) {
+                    var frag = g.document.createDocumentFragment();
+                    var kids = nativeChildNodesOf(this);
+                    for (var i = 0; i < kids.length; i++) __borgor_append_child(frag.__nodeId, kids[i].__nodeId);
+                    this.__templateContent = frag;
+                }
+                return this.__templateContent;
             }
-            return undefined;
+            return this.__ownContent;
+        },
+        set: function(v) {
+            if (this.tagName === "TEMPLATE") return;
+            this.__ownContent = v;
         }
     });
     Object.defineProperty(HTMLElement.prototype, "sheet", {
@@ -2231,18 +3016,24 @@
             if (this.tagName === "STYLE" || this.tagName === "LINK") {
                 if (!this.__sheet) {
                     var sh = new g.CSSStyleSheet();
+                    sh.ownerNode = this;
                     if (this.tagName === "STYLE") {
-                        sh.ownerNode = this;
                         var initialTxt = this.textContent || "";
                         if (initialTxt.trim()) {
-                            sh.cssRules = [{ cssText: initialTxt }];
+                            sh._initFromText(initialTxt);
                         }
+                    } else {
+                        sh.href = this.getAttribute("href") || null;
                     }
                     this.__sheet = sh;
                 }
                 return this.__sheet;
             }
-            return null;
+            return this.__ownSheet !== undefined ? this.__ownSheet : null;
+        },
+        set: function(v) {
+            if (this.tagName === "STYLE" || this.tagName === "LINK") return;
+            this.__ownSheet = v;
         }
     });
     Object.defineProperty(HTMLElement.prototype, "offsetWidth", { configurable: true, get: function() { return Math.round(this.getBoundingClientRect().width); } });
@@ -2321,6 +3112,246 @@
         SubEl.prototype.constructor = SubEl;
         g[name] = SubEl;
     });
+    g.HTMLOptionsCollection = g.HTMLOptionsCollection || function HTMLOptionsCollection() {};
+    Object.defineProperties(g.HTMLOptionElement.prototype, {
+        selected: {
+            configurable: true,
+            get: function() {
+                if (this.__selected !== undefined) return !!this.__selected;
+                return this.hasAttribute("selected");
+            },
+            set: function(v) {
+                var b = !!v;
+                this.__selected = b;
+                if (b) {
+                    var p = this.parentElement;
+                    while (p && p.tagName !== "SELECT") p = p.parentElement;
+                    if (p && !p.multiple) {
+                        var opts = p.options;
+                        for (var i = 0; i < opts.length; i++) {
+                            if (opts[i] !== this) opts[i].__selected = false;
+                        }
+                        __borgor_set_form_value(p.__nodeId, this.value);
+                    }
+                }
+            }
+        },
+        defaultSelected: {
+            configurable: true,
+            get: function() { return this.hasAttribute("selected"); },
+            set: function(v) {
+                if (v) this.setAttribute("selected", "");
+                else this.removeAttribute("selected");
+            }
+        },
+        value: {
+            configurable: true,
+            get: function() {
+                var a = this.getAttribute("value");
+                return a !== null ? a : (this.textContent || "").trim();
+            },
+            set: function(v) { this.setAttribute("value", String(v)); }
+        },
+        text: {
+            configurable: true,
+            get: function() { return (this.textContent || "").trim(); },
+            set: function(v) { this.textContent = v == null ? "" : String(v); }
+        },
+        label: {
+            configurable: true,
+            get: function() {
+                var l = this.getAttribute("label");
+                return l !== null ? l : this.text;
+            },
+            set: function(v) { this.setAttribute("label", String(v)); }
+        },
+        index: {
+            configurable: true,
+            get: function() {
+                var p = this.parentElement;
+                while (p && p.tagName !== "SELECT") p = p.parentElement;
+                if (!p) return 0;
+                var opts = p.options;
+                for (var i = 0; i < opts.length; i++) {
+                    if (opts[i] === this) return i;
+                }
+                return 0;
+            }
+        }
+    });
+    Object.defineProperties(g.HTMLSelectElement.prototype, {
+        options: {
+            configurable: true,
+            get: function() {
+                var sel = this;
+                var list = this.querySelectorAll("option");
+                list.item = function(i) { return this[i] || null; };
+                list.namedItem = function(name) {
+                    for (var i = 0; i < this.length; i++) {
+                        if (this[i].id === name || this[i].getAttribute("name") === name) return this[i];
+                    }
+                    return null;
+                };
+                list.add = function(opt, before) { sel.add(opt, before); };
+                list.remove = function(idx) { sel.remove(idx); };
+                return list;
+            }
+        },
+        selectedOptions: {
+            configurable: true,
+            get: function() {
+                var opts = this.options;
+                var out = [];
+                for (var i = 0; i < opts.length; i++) {
+                    if (opts[i].selected) out.push(opts[i]);
+                }
+                if (!out.length && !this.multiple && opts.length > 0) out.push(opts[0]);
+                out.item = function(i) { return this[i] || null; };
+                return out;
+            }
+        },
+        selectedIndex: {
+            configurable: true,
+            get: function() {
+                var opts = this.options;
+                for (var i = 0; i < opts.length; i++) {
+                    if (opts[i].selected) return i;
+                }
+                return (!this.multiple && opts.length > 0) ? 0 : -1;
+            },
+            set: function(idx) {
+                var n = Number(idx);
+                var opts = this.options;
+                for (var i = 0; i < opts.length; i++) {
+                    opts[i].__selected = (i === n);
+                }
+                if (n >= 0 && n < opts.length) {
+                    __borgor_set_form_value(this.__nodeId, opts[n].value);
+                }
+            }
+        },
+        multiple: {
+            configurable: true,
+            get: function() { return this.hasAttribute("multiple"); },
+            set: function(v) {
+                if (v) this.setAttribute("multiple", "");
+                else this.removeAttribute("multiple");
+            }
+        },
+        type: {
+            configurable: true,
+            get: function() { return this.multiple ? "select-multiple" : "select-one"; }
+        },
+        length: {
+            configurable: true,
+            get: function() { return this.options.length; }
+        },
+        value: {
+            configurable: true,
+            get: function() {
+                var opts = this.options;
+                for (var i = 0; i < opts.length; i++) {
+                    if (opts[i].selected) return opts[i].value;
+                }
+                if (!this.multiple && opts.length > 0) return opts[0].value;
+                return __borgor_get_form_value(this.__nodeId);
+            },
+            set: function(v) {
+                var s = String(v == null ? "" : v);
+                __borgor_set_form_value(this.__nodeId, s);
+                var opts = this.options;
+                for (var i = 0; i < opts.length; i++) {
+                    opts[i].__selected = (opts[i].value === s);
+                }
+            }
+        }
+    });
+    g.HTMLSelectElement.prototype.add = function(opt, before) {
+        if (!opt) return;
+        if (typeof before === "number") {
+            var ref = this.options[before] || null;
+            this.insertBefore(opt, ref);
+        } else if (before && before.__nodeId != null) {
+            this.insertBefore(opt, before);
+        } else {
+            this.appendChild(opt);
+        }
+    };
+    g.HTMLSelectElement.prototype.remove = function(idx) {
+        if (idx === undefined) {
+            if (this.parentNode) this.parentNode.removeChild(this);
+            return;
+        }
+        var opt = this.options[idx];
+        if (opt && opt.parentNode) opt.parentNode.removeChild(opt);
+    };
+    g.Option = function(text, value, defaultSelected, selected) {
+        var opt = g.document.createElement("option");
+        if (text != null) opt.textContent = String(text);
+        if (value != null) opt.setAttribute("value", String(value));
+        if (defaultSelected) opt.defaultSelected = true;
+        if (selected) opt.selected = true;
+        return opt;
+    };
+    Object.defineProperties(g.HTMLInputElement.prototype, {
+        defaultValue: {
+            configurable: true,
+            get: function() { return this.getAttribute("value") || ""; },
+            set: function(v) { this.setAttribute("value", String(v)); }
+        },
+        defaultChecked: {
+            configurable: true,
+            get: function() { return this.hasAttribute("checked"); },
+            set: function(v) {
+                if (v) this.setAttribute("checked", "");
+                else this.removeAttribute("checked");
+            }
+        },
+        files: {
+            configurable: true,
+            get: function() { return this.__files || []; },
+            set: function(v) { this.__files = v; }
+        }
+    });
+    Object.defineProperties(g.HTMLTextAreaElement.prototype, {
+        defaultValue: {
+            configurable: true,
+            get: function() { return this.textContent || ""; },
+            set: function(v) { this.textContent = v == null ? "" : String(v); }
+        },
+        type: {
+            configurable: true,
+            get: function() { return "textarea"; }
+        }
+    });
+    Object.defineProperties(g.HTMLFormElement.prototype, {
+        elements: {
+            configurable: true,
+            get: function() {
+                var list = this.querySelectorAll("input,select,textarea,button,fieldset,object,output");
+                list.item = function(i) { return this[i] || null; };
+                list.namedItem = function(name) {
+                    for (var i = 0; i < this.length; i++) {
+                        if (this[i].id === name || this[i].getAttribute("name") === name) return this[i];
+                    }
+                    return null;
+                };
+                return list;
+            }
+        },
+        length: {
+            configurable: true,
+            get: function() { return this.elements.length; }
+        }
+    });
+    g.HTMLFormElement.prototype.reset = function() {
+        var els = this.elements;
+        for (var i = 0; i < els.length; i++) {
+            if (els[i].tagName === "INPUT" || els[i].tagName === "TEXTAREA") {
+                els[i].value = els[i].defaultValue || "";
+            }
+        }
+    };
     ["SVGSVGElement", "SVGPathElement", "SVGGElement", "SVGTextElement", "SVGCircleElement",
      "SVGRectElement", "SVGLineElement", "SVGPolygonElement", "SVGPolylineElement", "SVGUseElement",
      "SVGDefsElement"].forEach(function(name) {
@@ -2329,6 +3360,75 @@
         SubSvg.prototype.constructor = SubSvg;
         g[name] = SubSvg;
     });
+    Object.defineProperties(g.HTMLImageElement.prototype, {
+        src: {
+            configurable: true,
+            get: function() {
+                var raw = __borgor_get_attr(this.__nodeId, "src");
+                if (!raw) return "";
+                try { return new BorgorURL(raw, __borgor_get_url()).toString(); }
+                catch (_e) { return raw; }
+            },
+            set: function(v) {
+                if (v == null) {
+                    this.__loadPending = false;
+                    this.__loadedSrc = null;
+                    __borgor_remove_attr(this.__nodeId, "src");
+                } else {
+                    var s = String(v);
+                    var prev = __borgor_get_attr(this.__nodeId, "src");
+                    __borgor_set_attr(this.__nodeId, "src", s);
+                    if (s.trim() && s !== prev) {
+                        _scheduleImgLoad(this, s);
+                    }
+                }
+            }
+        },
+        currentSrc: {
+            configurable: true,
+            get: function() { return this.src; }
+        },
+        complete: {
+            configurable: true,
+            get: function() {
+                var raw = __borgor_get_attr(this.__nodeId, "src");
+                if (!raw || !raw.trim()) return false;
+                if (this.__loadPending) return false;
+                return true;
+            }
+        },
+        naturalWidth: {
+            configurable: true,
+            get: function() {
+                if (!this.complete) return 0;
+                var w = Number(__borgor_get_attr(this.__nodeId, "width"));
+                if (w > 0) return w;
+                var rect = this.getBoundingClientRect();
+                return rect.width > 0 ? Math.round(rect.width) : 320;
+            }
+        },
+        naturalHeight: {
+            configurable: true,
+            get: function() {
+                if (!this.complete) return 0;
+                var h = Number(__borgor_get_attr(this.__nodeId, "height"));
+                if (h > 0) return h;
+                var rect = this.getBoundingClientRect();
+                return rect.height > 0 ? Math.round(rect.height) : 180;
+            }
+        },
+        decoding: {
+            configurable: true,
+            get: function() { return __borgor_get_attr(this.__nodeId, "decoding") || "auto"; },
+            set: function(v) { __borgor_set_attr(this.__nodeId, "decoding", String(v || "auto")); }
+        },
+        loading: {
+            configurable: true,
+            get: function() { return __borgor_get_attr(this.__nodeId, "loading") || "eager"; },
+            set: function(v) { __borgor_set_attr(this.__nodeId, "loading", String(v || "eager")); }
+        }
+    });
+    g.HTMLImageElement.prototype.decode = function() { return Promise.resolve(); };
     g.Image = function(w, h) {
         const img = g.document.createElement("img");
         if (w != null) img.width = w;
@@ -2341,27 +3441,332 @@
         return a;
     };
 
-    g.CSSStyleSheet = g.CSSStyleSheet || function() {
-        this.cssRules = [];
-        this.ownerNode = null;
-        var self = this;
-        function syncOwner() {
-            if (self.ownerNode && self.ownerNode.tagName === "STYLE") {
-                self.ownerNode.textContent = self.cssRules.map(function(r) { return r.cssText || ""; }).join("\n");
+    function _makeCssRuleStyle(declText) {
+        var props = Object.create(null);
+        var order = [];
+        var src = String(declText || "");
+        var start = 0, quote = "", paren = 0;
+        function pushDecl(chunk) {
+            var c = chunk.trim();
+            if (!c) return;
+            var col = c.indexOf(":");
+            if (col <= 0) return;
+            var k = c.slice(0, col).trim().toLowerCase();
+            var v = c.slice(col + 1).trim();
+            if (!(k in props)) order.push(k);
+            props[k] = v;
+        }
+        for (var i = 0; i < src.length; i++) {
+            var ch = src[i];
+            if (quote) {
+                if (ch === "\\" && i + 1 < src.length) { i++; continue; }
+                if (ch === quote) quote = "";
+                continue;
+            }
+            if (ch === '"' || ch === "'") { quote = ch; continue; }
+            if (ch === "(") { paren++; continue; }
+            if (ch === ")" && paren > 0) { paren--; continue; }
+            if (ch === ";" && paren === 0) {
+                pushDecl(src.slice(start, i));
+                start = i + 1;
             }
         }
+        pushDecl(src.slice(start));
+        var st = Object.create(g.CSSStyleDeclaration.prototype);
+        Object.defineProperties(st, {
+            cssText: {
+                enumerable: true,
+                configurable: true,
+                get: function() {
+                    return order.map(function(k) { return k + ": " + props[k] + ";"; }).join(" ");
+                },
+                set: function(v) {
+                    order.length = 0;
+                    for (var key in props) delete props[key];
+                    String(v || "").split(";").forEach(pushDecl);
+                }
+            },
+            length: { enumerable: true, configurable: true, get: function() { return order.length; } }
+        });
+        st.item = function(idx) { return order[idx] || ""; };
+        st.getPropertyValue = function(p) { return props[String(p || "").toLowerCase()] || ""; };
+        st.getPropertyPriority = function(p) {
+            var val = props[String(p || "").toLowerCase()] || "";
+            return /!important\s*$/i.test(val) ? "important" : "";
+        };
+        st.setProperty = function(p, v) {
+            var k = String(p || "").toLowerCase();
+            if (!(k in props)) order.push(k);
+            props[k] = String(v == null ? "" : v);
+        };
+        st.removeProperty = function(p) {
+            var k = String(p || "").toLowerCase();
+            var prev = props[k] || "";
+            delete props[k];
+            var idx = order.indexOf(k);
+            if (idx >= 0) order.splice(idx, 1);
+            return prev;
+        };
+        return new Proxy(st, {
+            get: function(target, prop, receiver) {
+                if (typeof prop === "symbol" || prop in target) return Reflect.get(target, prop, receiver);
+                return props[camelToKebab(prop)] || "";
+            },
+            set: function(target, prop, val, receiver) {
+                if (typeof prop === "symbol" || prop === "cssText") return Reflect.set(target, prop, val, receiver);
+                var k = camelToKebab(prop);
+                var vs = val == null ? "" : String(val).trim();
+                if (vs === "") target.removeProperty(k);
+                else target.setProperty(k, vs);
+                return true;
+            }
+        });
+    }
+
+    function _makeCssRuleList(arr) {
+        arr.item = function(i) { return this[i] || null; };
+        return arr;
+    }
+
+    function _stripCssComments(s) {
+        return String(s || "").replace(/\/\*[\s\S]*?\*\//g, "");
+    }
+
+    function _parseCssRules(cssText, parentSheet, parentRule) {
+        var rules = _makeCssRuleList([]);
+        var src = String(cssText || "");
+        var len = src.length;
+        var i = 0;
+        function skipWsAndComments() {
+            while (i < len) {
+                var ch = src[i];
+                if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f") {
+                    i++;
+                } else if (ch === "/" && i + 1 < len && src[i + 1] === "*") {
+                    var endC = src.indexOf("*/", i + 2);
+                    i = endC === -1 ? len : endC + 2;
+                } else {
+                    break;
+                }
+            }
+        }
+        while (i < len) {
+            skipWsAndComments();
+            if (i >= len) break;
+            var ruleStart = i;
+            var braceOpen = -1;
+            var stmtEnd = -1;
+            var quote = "";
+            while (i < len) {
+                var ch = src[i];
+                if (quote) {
+                    if (ch === "\\" && i + 1 < len) { i += 2; continue; }
+                    if (ch === quote) quote = "";
+                    i++;
+                    continue;
+                }
+                if (ch === "/" && i + 1 < len && src[i + 1] === "*") {
+                    var endC2 = src.indexOf("*/", i + 2);
+                    i = endC2 === -1 ? len : endC2 + 2;
+                    continue;
+                }
+                if (ch === '"' || ch === "'") { quote = ch; i++; continue; }
+                if (ch === "{") { braceOpen = i; i++; break; }
+                if (ch === ";") { stmtEnd = i; i++; break; }
+                i++;
+            }
+            if (stmtEnd !== -1) {
+                var stmt = src.slice(ruleStart, stmtEnd + 1).trim();
+                if (stmt) {
+                    var sr;
+                    if (/^@import\b/i.test(stmt)) {
+                        sr = Object.create(g.CSSImportRule.prototype);
+                        sr.type = 3;
+                    } else {
+                        sr = Object.create(g.CSSRule.prototype);
+                        sr.type = 0;
+                    }
+                    sr.cssText = stmt;
+                    sr.parentStyleSheet = parentSheet || null;
+                    sr.parentRule = parentRule || null;
+                    rules.push(sr);
+                }
+                continue;
+            }
+            if (braceOpen === -1) break;
+            var depth = 1;
+            quote = "";
+            var braceClose = len;
+            while (i < len && depth > 0) {
+                var c2 = src[i];
+                if (quote) {
+                    if (c2 === "\\" && i + 1 < len) { i += 2; continue; }
+                    if (c2 === quote) quote = "";
+                    i++;
+                    continue;
+                }
+                if (c2 === "/" && i + 1 < len && src[i + 1] === "*") {
+                    var endC3 = src.indexOf("*/", i + 2);
+                    i = endC3 === -1 ? len : endC3 + 2;
+                    continue;
+                }
+                if (c2 === '"' || c2 === "'") { quote = c2; i++; continue; }
+                if (c2 === "{") depth++;
+                else if (c2 === "}") {
+                    depth--;
+                    if (depth === 0) { braceClose = i; i++; break; }
+                }
+                i++;
+            }
+            var prelude = _stripCssComments(src.slice(ruleStart, braceOpen)).trim();
+            var body = src.slice(braceOpen + 1, braceClose);
+            var fullText = src.slice(ruleStart, Math.min(braceClose + 1, len)).trim();
+            if (!prelude) continue;
+            var ruleObj;
+            if (prelude[0] === "@") {
+                if (/^@media\b/i.test(prelude)) {
+                    ruleObj = Object.create(g.CSSMediaRule.prototype);
+                    ruleObj.type = 4;
+                    var cond = prelude.replace(/^@media\b/i, "").trim();
+                    ruleObj.conditionText = cond;
+                    ruleObj.media = {
+                        mediaText: cond,
+                        length: cond ? 1 : 0,
+                        0: cond,
+                        item: function(idx) { return idx === 0 ? cond : null; },
+                        toString: function() { return cond; }
+                    };
+                    ruleObj.cssRules = _parseCssRules(body, parentSheet, ruleObj);
+                    ruleObj.insertRule = function(r, idx) {
+                        var parsed = _parseCssRules(String(r), parentSheet, ruleObj);
+                        var k = typeof idx === "number" ? idx : 0;
+                        if (parsed.length) ruleObj.cssRules.splice(k, 0, parsed[0]);
+                        return k;
+                    };
+                    ruleObj.deleteRule = function(idx) { ruleObj.cssRules.splice(idx, 1); };
+                } else if (/^@supports\b/i.test(prelude)) {
+                    ruleObj = Object.create(g.CSSSupportsRule.prototype);
+                    ruleObj.type = 12;
+                    ruleObj.conditionText = prelude.replace(/^@supports\b/i, "").trim();
+                    ruleObj.cssRules = _parseCssRules(body, parentSheet, ruleObj);
+                } else if (/^@font-face\b/i.test(prelude)) {
+                    ruleObj = Object.create(g.CSSFontFaceRule.prototype);
+                    ruleObj.type = 5;
+                    ruleObj.style = _makeCssRuleStyle(body);
+                } else if (/^@(?:-webkit-|-moz-)?keyframes\b/i.test(prelude)) {
+                    ruleObj = Object.create(g.CSSKeyframesRule.prototype);
+                    ruleObj.type = 7;
+                    ruleObj.name = prelude.replace(/^@(?:-webkit-|-moz-)?keyframes\b/i, "").trim();
+                    ruleObj.cssRules = _parseCssRules(body, parentSheet, ruleObj);
+                } else if (/^@page\b/i.test(prelude)) {
+                    ruleObj = Object.create(g.CSSPageRule.prototype);
+                    ruleObj.type = 6;
+                    ruleObj.selectorText = prelude.replace(/^@page\b/i, "").trim();
+                    ruleObj.style = _makeCssRuleStyle(body);
+                } else {
+                    ruleObj = Object.create(g.CSSGroupingRule.prototype);
+                    ruleObj.type = 0;
+                    ruleObj.cssRules = _parseCssRules(body, parentSheet, ruleObj);
+                }
+            } else {
+                ruleObj = Object.create(g.CSSStyleRule.prototype);
+                ruleObj.type = 1;
+                ruleObj.selectorText = prelude;
+                (function(obj, bText) {
+                    var cachedStyle = null;
+                    Object.defineProperty(obj, "style", {
+                        enumerable: true,
+                        configurable: true,
+                        get: function() {
+                            if (!cachedStyle) cachedStyle = _makeCssRuleStyle(bText);
+                            return cachedStyle;
+                        }
+                    });
+                })(ruleObj, body);
+            }
+            ruleObj.cssText = fullText;
+            ruleObj.parentStyleSheet = parentSheet || null;
+            ruleObj.parentRule = parentRule || null;
+            rules.push(ruleObj);
+        }
+        return rules;
+    }
+
+    g.CSSStyleSheet = g.CSSStyleSheet || function() {
+        this._cssRules = null;
+        this._pendingText = null;
+        this.ownerNode = null;
+        this.href = null;
+        this.disabled = false;
+        this.type = "text/css";
+        var self = this;
+        function ensureRules() {
+            if (self._cssRules === null) {
+                if (self._pendingText !== null) {
+                    var txt = self._pendingText;
+                    self._pendingText = null;
+                    self._cssRules = _parseCssRules(txt, self, null);
+                } else {
+                    self._cssRules = _makeCssRuleList([]);
+                }
+            }
+            return self._cssRules;
+        }
+        Object.defineProperty(this, "cssRules", {
+            configurable: true,
+            get: function() { return ensureRules(); },
+            set: function(v) { this._pendingText = null; this._cssRules = v; }
+        });
+        Object.defineProperty(this, "rules", {
+            configurable: true,
+            get: function() { return ensureRules(); }
+        });
+        function syncOwner() {
+            if (self.ownerNode && self.ownerNode.tagName === "STYLE") {
+                var list = ensureRules();
+                self.ownerNode.textContent = list.map(function(r) { return r.cssText || ""; }).join("\n");
+            }
+        }
+        this._initFromText = function(txt) {
+            this._cssRules = null;
+            this._pendingText = String(txt || "");
+        };
         this.insertRule = function(rule, idx) {
-            var i = typeof idx === "number" ? idx : this.cssRules.length;
-            this.cssRules.splice(i, 0, { cssText: String(rule) });
+            var list = ensureRules();
+            var i = typeof idx === "number" ? Math.max(0, Math.min(idx, list.length)) : 0;
+            var raw = String(rule || "");
+            var parsed = _parseCssRules(raw, this, null);
+            var item = parsed.length > 0 ? parsed[0] : (function() {
+                var r = Object.create(g.CSSStyleRule.prototype);
+                r.type = 1;
+                r.selectorText = raw.split("{")[0].trim();
+                r.cssText = raw;
+                r.style = _makeCssRuleStyle("");
+                r.parentStyleSheet = self;
+                r.parentRule = null;
+                return r;
+            })();
+            list.splice(i, 0, item);
             syncOwner();
             return i;
         };
         this.deleteRule = function(idx) {
-            this.cssRules.splice(idx, 1);
-            syncOwner();
+            var list = ensureRules();
+            if (idx >= 0 && idx < list.length) {
+                list.splice(idx, 1);
+                syncOwner();
+            }
         };
+        this.addRule = function(sel, style, idx) {
+            var list = ensureRules();
+            var i = typeof idx === "number" ? idx : list.length;
+            this.insertRule(String(sel || "") + "{" + String(style || "") + "}", i);
+            return -1;
+        };
+        this.removeRule = function(idx) { this.deleteRule(idx || 0); };
         this.replaceSync = function(txt) {
-            this.cssRules = [{ cssText: String(txt || "") }];
+            this._pendingText = null;
+            this._cssRules = _parseCssRules(String(txt || ""), this, null);
             syncOwner();
         };
         this.replace = function(txt) { this.replaceSync(txt); return Promise.resolve(this); };
@@ -2430,14 +3835,25 @@
         this.parseFromString = function(str) {
             var container = g.document.createElement("html");
             container.innerHTML = String(str || "");
-            return {
-                documentElement: container,
-                body: container.querySelector("body") || container,
-                head: container.querySelector("head") || container,
-                querySelector: function(s) { return container.querySelector(s); },
-                querySelectorAll: function(s) { return container.querySelectorAll(s); },
-                getElementById: function(id) { return container.getElementById(id); }
-            };
+            var doc = Object.create(HTMLDocument.prototype);
+            doc.__nodeType = 9;
+            doc.__nodeName = "#document";
+            doc.documentElement = container;
+            doc.body = container.querySelector("body") || container;
+            doc.head = container.querySelector("head") || container;
+            doc.querySelector = function(s) { return container.querySelector(s); };
+            doc.querySelectorAll = function(s) { return container.querySelectorAll(s); };
+            doc.getElementById = function(id) { return container.getElementById(id); };
+            doc.getElementsByTagName = function(t) { return container.querySelectorAll(String(t)); };
+            doc.getElementsByClassName = function(c) { return container.getElementsByClassName(c); };
+            doc.createElement = function(t) { return g.document.createElement(t); };
+            doc.createElementNS = function(ns, t) { return g.document.createElementNS(ns, t); };
+            doc.createTextNode = function(t) { return g.document.createTextNode(t); };
+            doc.createComment = function(t) { return g.document.createComment(t); };
+            doc.createDocumentFragment = function() { return g.document.createDocumentFragment(); };
+            doc.adoptNode = function(n) { return n; };
+            doc.importNode = function(n, deep) { return g.document.importNode(n, deep); };
+            return doc;
         };
     };
     g.XMLSerializer = g.XMLSerializer || function() {
@@ -2482,19 +3898,104 @@
 
     const _svgTags = { svg: 1, path: 1, circle: 1, rect: 1, g: 1, polygon: 1, polyline: 1, line: 1, defs: 1, use: 1 };
     g.__borgor_elements = Object.create(null);
+    const _htmlTagProto = {
+        template: g.HTMLTemplateElement.prototype,
+        img: g.HTMLImageElement.prototype,
+        script: g.HTMLScriptElement.prototype,
+        link: g.HTMLLinkElement.prototype,
+        style: g.HTMLStyleElement.prototype,
+        canvas: g.HTMLCanvasElement.prototype,
+        video: g.HTMLVideoElement.prototype,
+        audio: g.HTMLAudioElement.prototype,
+        input: g.HTMLInputElement.prototype,
+        form: g.HTMLFormElement.prototype,
+        a: g.HTMLAnchorElement.prototype,
+        button: g.HTMLButtonElement.prototype,
+        div: g.HTMLDivElement.prototype,
+        span: g.HTMLSpanElement.prototype,
+        iframe: g.HTMLIFrameElement.prototype,
+        slot: g.HTMLSlotElement.prototype,
+        meta: g.HTMLMetaElement.prototype,
+        body: g.HTMLBodyElement.prototype,
+        html: g.HTMLHtmlElement.prototype,
+        head: g.HTMLHeadElement.prototype,
+        title: g.HTMLTitleElement.prototype,
+        h1: g.HTMLHeadingElement.prototype,
+        h2: g.HTMLHeadingElement.prototype,
+        h3: g.HTMLHeadingElement.prototype,
+        h4: g.HTMLHeadingElement.prototype,
+        h5: g.HTMLHeadingElement.prototype,
+        h6: g.HTMLHeadingElement.prototype,
+        p: g.HTMLParagraphElement.prototype,
+        pre: g.HTMLPreElement.prototype,
+        ul: g.HTMLUListElement.prototype,
+        ol: g.HTMLOListElement.prototype,
+        li: g.HTMLLIElement.prototype,
+        dl: g.HTMLDListElement.prototype,
+        table: g.HTMLTableElement.prototype,
+        tr: g.HTMLTableRowElement.prototype,
+        td: g.HTMLTableCellElement.prototype,
+        th: g.HTMLTableCellElement.prototype,
+        thead: g.HTMLTableSectionElement.prototype,
+        tbody: g.HTMLTableSectionElement.prototype,
+        tfoot: g.HTMLTableSectionElement.prototype,
+        select: g.HTMLSelectElement.prototype,
+        option: g.HTMLOptionElement.prototype,
+        textarea: g.HTMLTextAreaElement.prototype,
+        label: g.HTMLLabelElement.prototype,
+        fieldset: g.HTMLFieldSetElement.prototype,
+        legend: g.HTMLLegendElement.prototype,
+        source: g.HTMLSourceElement.prototype,
+        track: g.HTMLTrackElement.prototype,
+        picture: g.HTMLPictureElement.prototype,
+        object: g.HTMLObjectElement.prototype,
+        embed: g.HTMLEmbedElement.prototype,
+        details: g.HTMLDetailsElement.prototype,
+        dialog: g.HTMLDialogElement.prototype,
+        time: g.HTMLTimeElement.prototype,
+        data: g.HTMLDataElement.prototype,
+        blockquote: g.HTMLQuoteElement.prototype,
+        q: g.HTMLQuoteElement.prototype,
+        ins: g.HTMLModElement.prototype,
+        del: g.HTMLModElement.prototype,
+        br: g.HTMLBRElement.prototype,
+        hr: g.HTMLHRElement.prototype
+    };
+    const _svgTagProto = {
+        svg: g.SVGSVGElement.prototype,
+        path: g.SVGPathElement.prototype,
+        g: g.SVGGElement.prototype,
+        text: g.SVGTextElement.prototype,
+        circle: g.SVGCircleElement.prototype,
+        rect: g.SVGRectElement.prototype,
+        line: g.SVGLineElement.prototype,
+        polygon: g.SVGPolygonElement.prototype,
+        polyline: g.SVGPolylineElement.prototype,
+        use: g.SVGUseElement.prototype,
+        defs: g.SVGDefsElement.prototype
+    };
     function wrapNode(id) {
         if (id < 0) return null;
+        if (id === 0 && g.document) return g.document;
         if (!g.__borgor_elements[id]) {
             var el = new BorgorElement(id);
             var info = nodeInfo(id);
+            el.__nodeType = info.nodeType;
+            el.__nodeName = info.nodeName;
+            el.__tagName = info.tagName || "";
+            el.__localName = el.__tagName.toLowerCase();
             if (info.nodeType === 3) Object.setPrototypeOf(el, Text.prototype);
             else if (info.nodeType === 8) Object.setPrototypeOf(el, Comment.prototype);
             else if (info.tagName === "SHADOW-ROOT") Object.setPrototypeOf(el, ShadowRoot.prototype);
             else if (info.tagName === "BORGOR-FRAGMENT") {
                 el.__isFragment = true;
+                el.__nodeType = 11;
+                el.__nodeName = "#document-fragment";
                 Object.setPrototypeOf(el, DocumentFragment.prototype);
-            } else if (_svgTags[info.tagName.toLowerCase()]) {
-                Object.setPrototypeOf(el, SVGElement.prototype);
+            } else if (_svgTags[el.__localName]) {
+                Object.setPrototypeOf(el, _svgTagProto[el.__localName] || SVGElement.prototype);
+            } else if (_htmlTagProto[el.__localName]) {
+                Object.setPrototypeOf(el, _htmlTagProto[el.__localName]);
             }
             g.__borgor_elements[id] = el;
         }
@@ -2568,7 +4069,20 @@
         };
     }
 
+    g.FontFace = g.FontFace || function(family, source, descriptors) {
+        this.family = String(family || "");
+        this.source = source;
+        this.style = (descriptors && descriptors.style) || "normal";
+        this.weight = (descriptors && descriptors.weight) || "normal";
+        this.stretch = (descriptors && descriptors.stretch) || "normal";
+        this.status = "loaded";
+        this.loaded = Promise.resolve(this);
+        this.load = function() { return Promise.resolve(this); };
+    };
     g.document = Object.create(HTMLDocument.prototype);
+    g.document.__nodeType = 9;
+    g.document.__nodeName = "#document";
+    g.__borgor_elements[0] = g.document;
     Object.assign(g.document, {
         readyState: "interactive",
         compatMode: "CSS1Compat",
@@ -2576,8 +4090,34 @@
         hidden: false,
         cookie: "",
         currentScript: null,
-        styleSheets: [],
         adoptedStyleSheets: [],
+        contains: function(other) {
+            return other === g.document || !!(other && other.isConnected);
+        },
+        fonts: (function() {
+            var set = [];
+            var ffs = {
+                status: "loaded",
+                get size() { return set.length; },
+                ready: Promise.resolve(),
+                load: function() { return Promise.resolve([]); },
+                check: function() { return true; },
+                add: function(ff) { if (ff && set.indexOf(ff) === -1) set.push(ff); return ffs; },
+                delete: function(ff) { var i = set.indexOf(ff); if (i >= 0) { set.splice(i, 1); return true; } return false; },
+                clear: function() { set.length = 0; },
+                has: function(ff) { return set.indexOf(ff) !== -1; },
+                forEach: function(fn, thisArg) { set.forEach(fn, thisArg); },
+                values: function() { return set[Symbol.iterator](); },
+                keys: function() { return set[Symbol.iterator](); },
+                entries: function() { return set.map(function(f) { return [f, f]; })[Symbol.iterator](); },
+                addEventListener: function() {},
+                removeEventListener: function() {},
+                dispatchEvent: function() { return true; }
+            };
+            ffs[Symbol.iterator] = function() { return set[Symbol.iterator](); };
+            ffs.ready = Promise.resolve(ffs);
+            return ffs;
+        })(),
         implementation: {
             createHTMLDocument: function(title) {
                 var parser = new g.DOMParser();
@@ -2633,7 +4173,12 @@
             return new g.Event("", { bubbles: false, cancelable: false });
         },
         adoptNode: function(n) { return n; },
-        importNode: function(n, deep) { return n && n.cloneNode ? n.cloneNode(deep) : n; }
+        importNode: function(n, deep) {
+            if (!n || !n.cloneNode) return n;
+            var cloned = n.cloneNode(deep);
+            if (_hasCustomElements && cloned) upgradeSubtree(cloned);
+            return cloned;
+        }
     });
     Object.defineProperty(Node.prototype, "baseURI", {
         configurable: true,
@@ -2657,8 +4202,27 @@
     g.History = g.History || function() {};
     g.NodeList = g.NodeList || Array;
     g.HTMLCollection = g.HTMLCollection || Array;
+    g.HTMLAllCollection = g.HTMLAllCollection || function HTMLAllCollection() {};
+    g.HTMLAllCollection.prototype.item = function(i) {
+        var all = g.document ? g.document.querySelectorAll("*") : [];
+        return (typeof i === "number" && i >= 0 && i < all.length) ? all[i] : null;
+    };
+    g.HTMLAllCollection.prototype.namedItem = function(name) {
+        return g.document ? (g.document.getElementById(name) || g.document.querySelector("[name=\"" + String(name).replace(/"/g, "\\\"") + "\"]")) : null;
+    };
+    Object.defineProperty(g.HTMLAllCollection.prototype, "length", {
+        configurable: true,
+        get: function() { return g.document ? g.document.querySelectorAll("*").length : 0; }
+    });
+    var _docAll = typeof __borgor_create_html_all === "function" ? __borgor_create_html_all() : Object.create(null);
+    if (_docAll !== undefined && _docAll !== null) {
+        try {
+            Object.setPrototypeOf(_docAll, g.HTMLAllCollection.prototype);
+        } catch (_e) {}
+    }
 
     Object.defineProperties(g.document, {
+        all: { configurable: true, get: function() { return _docAll; } },
         ownerDocument: { configurable: true, get: function() { return g.document; } },
         title: { configurable: true, get: function() { return __borgor_get_title(); }, set: function(v) { __borgor_set_title(String(v)); } },
         URL: { configurable: true, get: function() { return __borgor_get_url(); } },
@@ -2672,6 +4236,18 @@
         scrollingElement: { configurable: true, get: function() { return wrapNode(__borgor_query("html")); } },
         activeElement: { configurable: true, get: function() { return wrapNode(__borgor_query("body")); } },
         scripts: { configurable: true, get: function() { return g.document.querySelectorAll("script"); } },
+        styleSheets: {
+            configurable: true,
+            get: function() {
+                var nodes = g.document.querySelectorAll("style, link[rel=stylesheet]");
+                var sheets = [];
+                for (var i = 0; i < nodes.length; i++) {
+                    if (nodes[i] && nodes[i].sheet) sheets.push(nodes[i].sheet);
+                }
+                sheets.item = function(idx) { return this[idx] || null; };
+                return sheets;
+            }
+        },
         children: { configurable: true, get: function() { var h = wrapNode(__borgor_query("html")); return h ? [h] : []; } },
         firstElementChild: { configurable: true, get: function() { return wrapNode(__borgor_query("html")); } },
         lastElementChild: { configurable: true, get: function() { return wrapNode(__borgor_query("html")); } },
@@ -2684,5 +4260,8 @@
     };
     g.document.getElementsByTagNameNS = function(_ns, tag) { return g.document.getElementsByTagName(tag); };
 
+    g.__borgor_set_current_script = function(id) {
+        g.document.currentScript = typeof id === "number" ? wrapNode(id) : null;
+    };
     g.__borgor_modules = Object.create(null);
 })(globalThis);

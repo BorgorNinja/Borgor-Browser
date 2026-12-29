@@ -207,7 +207,22 @@ impl Document {
         self.alloc_node(NodeKind::Text(text.into()))
     }
 
+    fn is_ancestor_or_self(&self, candidate_ancestor: NodeId, mut node: NodeId) -> bool {
+        loop {
+            if node == candidate_ancestor {
+                return true;
+            }
+            match self.nodes[node.0].parent {
+                Some(p) => node = p,
+                None => return false,
+            }
+        }
+    }
+
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        if self.is_ancestor_or_self(child, parent) {
+            return;
+        }
         if let Some(old_parent) = self.nodes[child.0].parent {
             self.nodes[old_parent.0].children.retain(|&c| c != child);
         }
@@ -248,6 +263,9 @@ impl Document {
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
+        if self.is_ancestor_or_self(new_child, parent) {
+            return;
+        }
         if let Some(old_parent) = self.nodes[new_child.0].parent {
             self.nodes[old_parent.0].children.retain(|&c| c != new_child);
         }
@@ -419,14 +437,37 @@ impl Document {
     }
 
     pub fn title(&self) -> String {
-        if let Some(title_id) = self.first_element_by_tag("title") {
-            let raw = self.text_content(title_id);
-            let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !normalized.is_empty() {
-                return normalized;
+        let mut fallback = None;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if let Some(el) = node.as_element()
+                && el.tag_name == "title"
+            {
+                let id = NodeId(i);
+                let mut inside_svg = false;
+                let mut p = node.parent;
+                while let Some(pid) = p {
+                    if let Some(pel) = self.nodes[pid.0].as_element()
+                        && pel.tag_name == "svg"
+                    {
+                        inside_svg = true;
+                        break;
+                    }
+                    p = self.nodes[pid.0].parent;
+                }
+                let raw = self.text_content(id);
+                let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                if normalized.is_empty() {
+                    continue;
+                }
+                if !inside_svg {
+                    return normalized;
+                }
+                if fallback.is_none() {
+                    fallback = Some(normalized);
+                }
             }
         }
-        String::new()
+        fallback.unwrap_or_default()
     }
 
     pub fn effective_base_url(&self) -> String {
