@@ -515,7 +515,7 @@ fn build_taffy_element(
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> Option<taffy::NodeId> {
     let style_ref = styled.get(el_id)?;
-    if style_ref.is_display_none() {
+    if style_ref.is_display_none() || style_ref.is_visually_clipped() {
         return None;
     }
 
@@ -545,6 +545,17 @@ fn build_taffy_element(
     }
 
     if style_ref.is_table() {
+        if doc
+            .node(el_id)
+            .parent
+            .and_then(|pid| styled.get(pid))
+            .is_some_and(|ps| ps.text_align_mode() == TextAlignMode::Center)
+            && taffy_style.margin.left == taffy::LengthPercentageAuto::length(0.0)
+            && taffy_style.margin.right == taffy::LengthPercentageAuto::length(0.0)
+        {
+            taffy_style.margin.left = taffy::LengthPercentageAuto::AUTO;
+            taffy_style.margin.right = taffy::LengthPercentageAuto::AUTO;
+        }
         return build_taffy_table(
             doc,
             styled,
@@ -986,16 +997,18 @@ fn wrap_float_blocks(
             let l_items = std::mem::take(left);
             if l_items.len() == 1 {
                 row_children.push(l_items[0]);
-            } else if let Ok(col) = taffy.new_with_children(
+            } else if let Ok(row) = taffy.new_with_children(
                 taffy::Style {
                     display: taffy::Display::Flex,
-                    flex_direction: taffy::FlexDirection::Column,
-                    flex_shrink: 0.0,
+                    flex_direction: taffy::FlexDirection::Row,
+                    flex_wrap: taffy::FlexWrap::Wrap,
+                    align_items: taffy::AlignItems::FLEX_START,
+                    flex_shrink: 1.0,
                     ..Default::default()
                 },
                 &l_items,
             ) {
-                row_children.push(col);
+                row_children.push(row);
             }
         }
         if !flow.is_empty() {
@@ -1029,11 +1042,13 @@ fn wrap_float_blocks(
                     let _ = taffy.set_style(r_items[0], st);
                 }
                 row_children.push(r_items[0]);
-            } else if let Ok(col) = taffy.new_with_children(
+            } else if let Ok(row) = taffy.new_with_children(
                 taffy::Style {
                     display: taffy::Display::Flex,
-                    flex_direction: taffy::FlexDirection::Column,
-                    flex_shrink: 0.0,
+                    flex_direction: taffy::FlexDirection::Row,
+                    flex_wrap: taffy::FlexWrap::Wrap,
+                    align_items: taffy::AlignItems::FLEX_START,
+                    flex_shrink: 1.0,
                     margin: taffy::Rect {
                         left: if auto_left && row_children.is_empty() {
                             taffy::LengthPercentageAuto::AUTO
@@ -1046,7 +1061,7 @@ fn wrap_float_blocks(
                 },
                 &r_items,
             ) {
-                row_children.push(col);
+                row_children.push(row);
             }
         }
         if let Ok(row) = taffy.new_with_children(
@@ -1811,9 +1826,15 @@ fn collect_layout_results(
                             interactive_tag,
                         });
                     }
+                    let mask_url = nstyle
+                        .mask_image_url()
+                        .map(|raw| resolve_asset_url(doc, &raw));
+                    let clip_text = nstyle.is_background_clip_text();
                     let bg_image_url = nstyle
                         .background_image_url()
-                        .map(|raw| resolve_asset_url(doc, &raw));
+                        .map(|raw| resolve_asset_url(doc, &raw))
+                        .or_else(|| mask_url.clone());
+                    let suppress_solid_bg = clip_text || mask_url.is_some();
                     let box_order = *next_order;
                     *next_order += 1;
                     out.boxes.push(LayoutBox {
@@ -1823,8 +1844,16 @@ fn collect_layout_results(
                         border: bw,
                         border_colors: nstyle.border_colors(),
                         border_radii: nstyle.border_radii(layout.size.width, layout.size.height),
-                        background: nstyle.background_color(),
-                        background_gradient: nstyle.background_linear_gradient(),
+                        background: if suppress_solid_bg {
+                            RgbaColor::TRANSPARENT
+                        } else {
+                            nstyle.background_color()
+                        },
+                        background_gradient: if suppress_solid_bg {
+                            None
+                        } else {
+                            nstyle.background_linear_gradient()
+                        },
                         background_image_url: bg_image_url,
                         box_shadows: nstyle.box_shadows(),
                         opacity: nstyle.opacity(),

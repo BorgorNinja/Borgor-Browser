@@ -125,7 +125,7 @@ hr {
     margin-top: 0.5em;
     margin-bottom: 0.5em;
 }
-table { display: table; border-collapse: collapse; }
+table { display: table; border-collapse: collapse; text-align: start; }
 thead { display: table-header-group; }
 tbody { display: table-row-group; }
 tfoot { display: table-footer-group; }
@@ -379,9 +379,27 @@ impl ResolvedNodeStyle {
         self.computed.clone_visibility() != Visibility::Visible
     }
 
-    pub fn color(&self) -> RgbaColor {
+    fn raw_color(&self) -> RgbaColor {
         let abs = self.computed.clone_color();
         RgbaColor::from_stylo_srgb(&abs)
+    }
+
+    /// `color: transparent` over a gradient background is the classic
+    /// `background-clip: text` idiom (stylo's servo build drops the `text`
+    /// keyword), so the gradient is meant to show through the glyphs only.
+    pub fn is_gradient_text(&self) -> bool {
+        self.raw_color().a == 0 && self.background_linear_gradient().is_some()
+    }
+
+    pub fn color(&self) -> RgbaColor {
+        let c = self.raw_color();
+        if c.a == 0
+            && let Some(g) = self.background_linear_gradient()
+            && let Some((_, stop)) = g.stops.get(g.stops.len() / 2)
+        {
+            return RgbaColor::from_rgba(stop.r, stop.g, stop.b, 255);
+        }
+        c
     }
 
     pub fn background_color(&self) -> RgbaColor {
@@ -565,7 +583,48 @@ impl ResolvedNodeStyle {
             .length
             .to_pixel_length(Au::from_f32_px(0.0))
             .px();
-        ti <= -500.0
+        if ti <= -500.0 {
+            return true;
+        }
+        if self.overflow_hidden() {
+            let pos = self.computed.get_position();
+            let w_s = pos.width.to_css_string();
+            let h_s = pos.height.to_css_string();
+            if matches!(w_s.as_str(), "0px" | "1px") && matches!(h_s.as_str(), "0px" | "1px") {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_background_clip_text(&self) -> bool {
+        self.is_gradient_text()
+            || self
+                .computed
+                .get_background()
+                .background_clip
+                .0
+                .iter()
+                .any(|c| c.to_css_string().eq_ignore_ascii_case("text"))
+    }
+
+    pub fn mask_image_url(&self) -> Option<String> {
+        use style::values::generics::image::GenericImage;
+        for img in &self.computed.get_svg().mask_image.0 {
+            if let GenericImage::Url(u) = img {
+                let raw = u.to_css_string();
+                let inner = raw
+                    .trim()
+                    .strip_prefix("url(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+                    .filter(|s| !s.is_empty());
+                if inner.is_some() {
+                    return inner;
+                }
+            }
+        }
+        None
     }
 
     pub fn z_index(&self) -> i32 {
@@ -822,12 +881,34 @@ fn collect_font_faces_from_rules(
     }
 }
 
+fn init_stylo_prefs() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.background-clip.text.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.webkit-text-fill-color.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.nth-child-of.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.backdrop-filter.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.contain.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.word-break.break-word.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.at-scope.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.zoom.enabled", true);
+    });
+}
+
 impl StyledDocument {
     pub fn get(&self, id: NodeId) -> Option<&ResolvedNodeStyle> {
         self.styles.get(id.0).and_then(|s| s.as_ref())
     }
 
     pub fn compute(doc: &Document, author_stylesheets: &[&str], config: &StyleConfig) -> Self {
+        init_stylo_prefs();
         thread_state::initialize(ThreadState::LAYOUT);
 
         let shared_lock = SharedRwLock::new();
@@ -888,8 +969,10 @@ impl StyledDocument {
         };
 
         let ua_sheet = parse_sheet(USER_AGENT_CSS, Origin::UserAgent);
+        let is_internal_page =
+            doc.base_url.starts_with("borgor://") || doc.base_url.starts_with("about:");
         let theme_sheet = parse_sheet(
-            if config.dark_mode {
+            if config.dark_mode && is_internal_page {
                 USER_AGENT_DARK_THEME_CSS
             } else {
                 USER_AGENT_LIGHT_THEME_CSS
@@ -1022,12 +1105,12 @@ impl StyledDocument {
             resolve_subtree(&dom_wrapper, &mut style_ctx, root_el, None, None, &mut styles);
         }
 
-        let default_bg = if config.dark_mode {
+        let default_bg = if config.dark_mode && is_internal_page {
             RgbaColor::from_rgba(20, 23, 31, 255)
         } else {
             RgbaColor::WHITE
         };
-        let default_fg = if config.dark_mode {
+        let default_fg = if config.dark_mode && is_internal_page {
             RgbaColor::from_rgba(232, 236, 244, 255)
         } else {
             RgbaColor::from_rgba(26, 28, 34, 255)
@@ -1093,6 +1176,14 @@ fn resolve_subtree<'a>(
     .resolve_style(parent_style, layout_parent_style);
 
     let computed = resolved.primary_style().clone();
+    if parent_style.is_none() {
+        let device = ctx.shared.stylist.device();
+        device.set_root_style(&computed);
+        let root_px = computed.get_font().font_size.computed_size().px();
+        if root_px.is_finite() && root_px > 0.0 {
+            device.set_root_font_size(root_px);
+        }
+    }
     let taffy = stylo_taffy::to_taffy_style(&computed);
     out[element.id().0] = Some(ResolvedNodeStyle {
         node_id: element.id(),

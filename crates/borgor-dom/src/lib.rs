@@ -846,10 +846,10 @@ impl Document {
     }
 
     pub fn walk_preorder(&self, root: NodeId, f: &mut impl FnMut(NodeId)) {
-        f(root);
-        let children = self.nodes[root.0].children.clone();
-        for child in children {
-            self.walk_preorder(child, f);
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            f(id);
+            stack.extend(self.nodes[id.0].children.iter().rev().copied());
         }
     }
 
@@ -1399,11 +1399,30 @@ fn split_top_level_commas(input: &str) -> Vec<&str> {
     parts
 }
 
-fn parse_selector_list(selector: &str) -> Vec<Vec<(Combinator, CompoundSelector)>> {
-    split_top_level_commas(selector)
-        .into_iter()
-        .filter_map(parse_complex_selector)
-        .collect()
+type ParsedSelectorList = std::rc::Rc<Vec<Vec<(Combinator, CompoundSelector)>>>;
+
+fn parse_selector_list(selector: &str) -> ParsedSelectorList {
+    thread_local! {
+        static SELECTOR_CACHE: std::cell::RefCell<std::collections::HashMap<String, ParsedSelectorList>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    SELECTOR_CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().get(selector) {
+            return hit.clone();
+        }
+        let parsed: ParsedSelectorList = std::rc::Rc::new(
+            split_top_level_commas(selector)
+                .into_iter()
+                .filter_map(parse_complex_selector)
+                .collect(),
+        );
+        let mut map = cache.borrow_mut();
+        if map.len() > 4096 {
+            map.clear();
+        }
+        map.insert(selector.to_string(), parsed.clone());
+        parsed
+    })
 }
 
 fn parse_complex_selector(sel: &str) -> Option<Vec<(Combinator, CompoundSelector)>> {

@@ -477,7 +477,7 @@
     };
     g.KeyboardEvent.prototype = Object.create(g.UIEvent.prototype);
     g.KeyboardEvent.prototype.constructor = g.KeyboardEvent;
-    ["FocusEvent", "InputEvent", "MessageEvent", "ErrorEvent", "PromiseRejectionEvent", "HashChangeEvent", "PopStateEvent", "PageTransitionEvent"].forEach(function(name) {
+    ["FocusEvent", "InputEvent", "MessageEvent", "ErrorEvent", "PromiseRejectionEvent", "HashChangeEvent", "PopStateEvent", "PageTransitionEvent", "AnimationEvent", "TransitionEvent", "WheelEvent", "PointerEvent", "TouchEvent", "DragEvent", "ClipboardEvent", "ProgressEvent", "StorageEvent", "CloseEvent", "SubmitEvent", "ToggleEvent", "CompositionEvent", "SecurityPolicyViolationEvent", "BeforeUnloadEvent", "MediaQueryListEvent"].forEach(function(name) {
         g[name] = function(type, opts) {
             g.Event.call(this, type, opts);
             if (opts && typeof opts === "object") Object.assign(this, opts);
@@ -496,27 +496,6 @@
     function normalizeCapture(opts) {
         return typeof opts === "boolean" ? opts : !!(opts && opts.capture);
     }
-    g.addEventListener = function(type, fn, opts) {
-        if (typeof fn !== "function") return;
-        if (!g.__borgor_listeners[type]) g.__borgor_listeners[type] = [];
-        g.__borgor_listeners[type].push({ fn: fn, capture: normalizeCapture(opts) });
-    };
-    g.removeEventListener = function(type, fn, opts) {
-        var list = g.__borgor_listeners[type];
-        if (!list) return;
-        var cap = normalizeCapture(opts);
-        g.__borgor_listeners[type] = list.filter(function(x) { return !(x.fn === fn && x.capture === cap); });
-    };
-    g.dispatchEvent = function(ev) {
-        if (!ev.target) ev.target = g;
-        ev.currentTarget = g;
-        var list = (g.__borgor_listeners[ev.type] || []).slice();
-        for (var i = 0; i < list.length; i++) {
-            list[i].fn.call(g, ev);
-            if (ev._stopImmediate) break;
-        }
-        return !ev.defaultPrevented;
-    };
 
     // Fetch / Headers / Request / Response / AbortController / XHR
     function Headers(init) {
@@ -976,6 +955,12 @@
         this.onerror = null;
         makeIdbEventTarget(this);
     }
+    function domStringList(arr) {
+        arr = Array.isArray(arr) ? arr : [];
+        Object.defineProperty(arr, "contains", { value: function(x) { return this.indexOf(String(x)) >= 0; }, enumerable: false, configurable: true });
+        Object.defineProperty(arr, "item", { value: function(i) { return this[i] === undefined ? null : this[i]; }, enumerable: false, configurable: true });
+        return arr;
+    }
     function makeStoreWrapper(dbName, storeName, tx) {
         function opReq(op, key, val) {
             const req = new IDBRequest();
@@ -1009,10 +994,22 @@
             });
             return req;
         }
+        function makeIndex(idxName) {
+            return {
+                name: idxName,
+                get: function(k) { return opReq("get", k); },
+                getKey: function(k) { return opReq("get", k); },
+                getAll: function() { return opReq("getAll", ""); },
+                getAllKeys: function() { return opReq("getAllKeys", ""); },
+                count: function() { return opReq("count", ""); },
+                openCursor: function() { return opReq("getAll", ""); },
+                openKeyCursor: function() { return opReq("getAll", ""); }
+            };
+        }
         var store = {
             name: storeName,
             transaction: tx || null,
-            indexNames: [],
+            indexNames: domStringList([]),
             put: function(value, key) {
                 const k = key != null ? key : (value && value.id != null ? value.id : "item");
                 return opReq("put", k, value);
@@ -1027,11 +1024,13 @@
             clear: function() { return opReq("clear", ""); },
             createIndex: function(name) {
                 if (store.indexNames.indexOf(String(name)) < 0) store.indexNames.push(String(name));
-                return { name: String(name), get: function(k) { return opReq("get", k); }, getAll: function() { return opReq("getAll", ""); } };
+                return makeIndex(String(name));
             },
             index: function(name) {
-                return { name: String(name), get: function(k) { return opReq("get", k); }, getAll: function() { return opReq("getAll", ""); } };
-            }
+                return makeIndex(String(name));
+            },
+            openCursor: function() { return opReq("getAll", ""); },
+            openKeyCursor: function() { return opReq("getAll", ""); }
         };
         return store;
     }
@@ -1046,7 +1045,7 @@
             _pending: 0,
             _completed: false,
             _scheduled: false,
-            objectStoreNames: Array.isArray(storeNames) ? storeNames.slice() : [String(storeNames)],
+            objectStoreNames: domStringList(Array.isArray(storeNames) ? storeNames.slice() : [String(storeNames)]),
             objectStore: function(sn) {
                 var targetName = String(sn || (Array.isArray(storeNames) ? storeNames[0] : storeNames));
                 return makeStoreWrapper(dbName, targetName, tx);
@@ -1067,6 +1066,9 @@
                 });
             }
         });
+        if (tx.objectStoreNames.length === 1) {
+            Object.defineProperty(tx, "store", { get: function() { return tx.objectStore(tx.objectStoreNames[0]); }, configurable: true });
+        }
         tx._scheduleComplete();
         return tx;
     }
@@ -1081,7 +1083,7 @@
                 const db = makeIdbEventTarget({
                     name: dbName,
                     version: res.version || ver,
-                    objectStoreNames: res.stores || [],
+                    objectStoreNames: domStringList(res.stores || []),
                     onclose: null,
                     onversionchange: null,
                     createObjectStore: function(storeName) {
@@ -1090,12 +1092,28 @@
                         return makeStoreWrapper(dbName, String(storeName), req.transaction);
                     },
                     deleteObjectStore: function(storeName) {
-                        db.objectStoreNames = db.objectStoreNames.filter(function(s) { return s !== String(storeName); });
+                        db.objectStoreNames = domStringList(db.objectStoreNames.filter(function(s) { return s !== String(storeName); }));
                     },
                     transaction: function(storeNames, mode) {
                         return makeIdbTransaction(db, dbName, storeNames, mode);
                     },
                     close: function() {}
+                });
+                ["getFromIndex", "getAllFromIndex", "getKeyFromIndex", "getAllKeysFromIndex", "countFromIndex"].forEach(function(m) {
+                    var im = m.replace("FromIndex", "").replace(/^./, function(c) { return c.toLowerCase(); });
+                    db[m] = function(storeName, indexName) {
+                        var rest = Array.prototype.slice.call(arguments, 2);
+                        var st = makeIdbTransaction(db, dbName, [String(storeName)], "readonly").objectStore(String(storeName));
+                        var ix = st.index(String(indexName));
+                        return ix[im].apply(ix, rest);
+                    };
+                });
+                ["count", "get", "getKey", "getAll", "getAllKeys", "put", "add", "delete", "clear"].forEach(function(m) {
+                    db[m] = function(storeName) {
+                        var rest = Array.prototype.slice.call(arguments, 1);
+                        var st = makeIdbTransaction(db, dbName, [String(storeName)], "readwrite").objectStore(String(storeName));
+                        return st[m].apply(st, rest);
+                    };
                 });
                 req.result = db;
                 req.readyState = "done";
@@ -1117,6 +1135,25 @@
             });
             return req;
         }
+    };
+    g.IDBRequest = IDBRequest;
+    g.IDBOpenDBRequest = IDBRequest;
+    g.IDBDatabase = function() {};
+    g.IDBTransaction = function() {};
+    g.IDBIndex = function() {};
+    g.IDBIndex.prototype = Object.create(Object.prototype);
+    g.IDBCursor = function() {};
+    g.IDBCursor.prototype.advance = function() {};
+    g.IDBCursor.prototype.continue = function() {};
+    g.IDBCursor.prototype.continuePrimaryKey = function() {};
+    g.IDBObjectStore = function() {};
+    g.IDBObjectStore.prototype.createIndex = function() { return new g.IDBIndex(); };
+    g.IDBObjectStore.prototype.index = function() { return new g.IDBIndex(); };
+    g.IDBKeyRange = {
+        only: function(v) { return { lower: v, upper: v }; },
+        bound: function(l, u) { return { lower: l, upper: u }; },
+        lowerBound: function(l) { return { lower: l }; },
+        upperBound: function(u) { return { upper: u }; }
     };
 
     // CanvasRenderingContext2D
@@ -1144,6 +1181,22 @@
             fill: function() { __borgor_canvas_op(nodeId, '{"op":"fill"}', 0, 0); },
             stroke: function() { __borgor_canvas_op(nodeId, '{"op":"stroke"}', 0, 0); },
             fillText: function(t, x, y) { __borgor_canvas_op(nodeId, JSON.stringify({ op: "fillText", text: String(t), x: Number(x)||0, y: Number(y)||0 }), 0, 0); },
+            createImageData: function(wOrImg, h) {
+                var w = (wOrImg && typeof wOrImg === "object") ? (Number(wOrImg.width) || 1) : (Number(wOrImg) || 1);
+                var hh = (wOrImg && typeof wOrImg === "object") ? (Number(wOrImg.height) || 1) : (Number(h) || 1);
+                return { width: w, height: hh, data: new Uint8ClampedArray(w * hh * 4) };
+            },
+            putImageData: function(imgData, dx, dy) {
+                if (!imgData || !imgData.data) return;
+                __borgor_canvas_op(nodeId, JSON.stringify({
+                    op: "putImageData",
+                    x: Number(dx) || 0,
+                    y: Number(dy) || 0,
+                    w: Number(imgData.width) || 0,
+                    h: Number(imgData.height) || 0,
+                    data: Array.from(imgData.data)
+                }), 0, 0);
+            },
             getImageData: function(x, y, w, h) {
                 const raw = __borgor_canvas_op(nodeId, JSON.stringify({ op: "getImageData", x: Number(x)||0, y: Number(y)||0, w: Number(w)||0, h: Number(h)||0 }), 0, 0);
                 const parsed = raw ? JSON.parse(raw) : { width: 0, height: 0, data: [] };
@@ -1200,42 +1253,120 @@
         }
     };
 
-    g.IntersectionObserver = function(cb) {
+    g.__borgor_intersection_observers = [];
+    g.IntersectionObserver = function(cb, options) {
         this._cb = cb;
         this._targets = [];
+        this._state = new Map();
+        this.root = (options && options.root) || null;
+        this.rootMargin = (options && options.rootMargin) || "0px";
+        this.thresholds = [0];
+        g.__borgor_intersection_observers.push(this);
+    };
+    g.IntersectionObserver.prototype._margin = function() {
+        var first = String(this.rootMargin).trim().split(/\s+/)[0] || "0px";
+        var n = parseFloat(first) || 0;
+        return first.indexOf("%") >= 0 ? (n / 100) * g.innerHeight : n;
+    };
+    g.IntersectionObserver.prototype._measure = function(target) {
+        var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : { top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 };
+        // Elements without a computed layout yet are reported as intersecting
+        // so lazy-render wrappers do not permanently hide fresh content.
+        var unlaid = rect.width === 0 && rect.height === 0;
+        var m = this._margin();
+        var visible = unlaid || (rect.bottom >= -m && rect.top <= g.innerHeight + m);
+        return { rect: rect, visible: visible };
+    };
+    g.IntersectionObserver.prototype._check = function(target, force) {
+        var r = this._measure(target);
+        var prev = this._state.get(target);
+        if (!force && prev === r.visible) return;
+        this._state.set(target, r.visible);
+        this._cb([{ target: target, isIntersecting: r.visible, intersectionRatio: r.visible ? 1.0 : 0.0, boundingClientRect: r.rect, intersectionRect: r.rect, rootBounds: null, time: g.performance ? g.performance.now() : 0 }], this);
     };
     g.IntersectionObserver.prototype.observe = function(target) {
-        if (!target) return;
+        if (!target || this._targets.indexOf(target) >= 0) return;
         this._targets.push(target);
-        const self = this;
+        var self = this;
         g.queueMicrotask(function() {
-            const rect = target.getBoundingClientRect ? target.getBoundingClientRect() : { top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 };
-            const visible = rect.bottom >= 0 && rect.top <= g.innerHeight && rect.width > 0 && rect.height > 0;
-            self._cb([{ target: target, isIntersecting: visible, intersectionRatio: visible ? 1.0 : 0.0, boundingClientRect: rect }], self);
+            if (self._targets.indexOf(target) >= 0) self._check(target, true);
         });
     };
-    g.IntersectionObserver.prototype.unobserve = function(t) { this._targets = this._targets.filter(x => x !== t); };
-    g.IntersectionObserver.prototype.disconnect = function() { this._targets = []; };
+    g.IntersectionObserver.prototype.unobserve = function(t) { this._targets = this._targets.filter(x => x !== t); this._state.delete(t); };
+    g.IntersectionObserver.prototype.disconnect = function() { this._targets = []; this._state.clear(); };
+    g.IntersectionObserver.prototype.takeRecords = function() { return []; };
+    g.__borgor_flush_intersection_observers = function() {
+        for (const obs of g.__borgor_intersection_observers) {
+            for (const t of obs._targets.slice()) obs._check(t, false);
+        }
+    };
 
     const _customRegistry = Object.create(null);
-    g.customElements = {
-        define: function(name, ctor) {
-            _customRegistry[String(name).toLowerCase()] = ctor;
-            g.customElements.upgrade(g.document.documentElement);
-        },
-        get: function(name) { return _customRegistry[String(name).toLowerCase()]; },
-        upgrade: function(root) {
-            if (!root) return;
-            for (const tag of Object.keys(_customRegistry)) {
-                const els = g.document.querySelectorAll(tag);
-                for (const el of els) {
-                    if (!el.__upgraded) {
-                        el.__upgraded = true;
-                        Object.setPrototypeOf(el, _customRegistry[tag].prototype);
-                        if (typeof el.connectedCallback === "function") el.connectedCallback();
-                    }
+    const _customWaiters = Object.create(null);
+    function upgradeElement(el, ctor) {
+        if (el.__upgraded) return;
+        el.__upgraded = true;
+        Object.setPrototypeOf(el, ctor.prototype);
+        g.__borgor_upgrading = el;
+        try {
+            new ctor();
+        } catch (e) {
+            if (g.console && g.console.error) g.console.error("custom element upgrade failed:", e && (e.stack || e.message || e));
+        }
+        g.__borgor_upgrading = null;
+        var observed = ctor.observedAttributes;
+        if (observed && typeof el.attributeChangedCallback === "function") {
+            for (var oi = 0; oi < observed.length; oi++) {
+                var av = el.getAttribute(observed[oi]);
+                if (av !== null) {
+                    try { el.attributeChangedCallback(observed[oi], null, av); } catch (_e) {}
                 }
             }
+        }
+        if (typeof el.connectedCallback === "function" && el.isConnected) {
+            el.__connectedFired = true;
+            try { el.connectedCallback(); } catch (e) {
+                if (g.console && g.console.error) g.console.error("connectedCallback failed:", e && (e.stack || e.message || e));
+            }
+        }
+    }
+    function upgradeTag(tag) {
+        const ctor = _customRegistry[tag];
+        if (!ctor) return;
+        const els = g.document.querySelectorAll(tag);
+        for (const el of els) upgradeElement(el, ctor);
+    }
+    g.__borgor_upgrade_element = function(el, tag) {
+        var ctor = _customRegistry[String(tag).toLowerCase()];
+        if (ctor) upgradeElement(el, ctor);
+        return el;
+    };
+    g.__borgor_custom_tag_for = function(ctor) {
+        for (const k of Object.keys(_customRegistry)) if (_customRegistry[k] === ctor) return k;
+        return null;
+    };
+    g.customElements = {
+        define: function(name, ctor) {
+            const key = String(name).toLowerCase();
+            _customRegistry[key] = ctor;
+            upgradeTag(key);
+            const waiters = _customWaiters[key];
+            if (waiters) {
+                delete _customWaiters[key];
+                waiters.forEach(function(res) { res(ctor); });
+            }
+        },
+        get: function(name) { return _customRegistry[String(name).toLowerCase()]; },
+        whenDefined: function(name) {
+            const key = String(name).toLowerCase();
+            if (_customRegistry[key]) return Promise.resolve(_customRegistry[key]);
+            return new Promise(function(res) {
+                (_customWaiters[key] = _customWaiters[key] || []).push(res);
+            });
+        },
+        upgrade: function(root) {
+            if (!root) return;
+            for (const tag of Object.keys(_customRegistry)) upgradeTag(tag);
         }
     };
 
@@ -1306,7 +1437,23 @@
     Element.prototype = Object.create(Node.prototype);
     Element.prototype.constructor = Element;
 
-    function HTMLElement() {}
+    function HTMLElement() {
+        if (g.__borgor_upgrading) {
+            var up = g.__borgor_upgrading;
+            g.__borgor_upgrading = null;
+            return up;
+        }
+        var nt = new.target;
+        if (nt && nt !== HTMLElement) {
+            var tag = g.__borgor_custom_tag_for(nt);
+            if (tag) {
+                var made = g.document.createElement(tag);
+                made.__upgraded = true;
+                Object.setPrototypeOf(made, nt.prototype);
+                return made;
+            }
+        }
+    }
     HTMLElement.prototype = Object.create(Element.prototype);
     HTMLElement.prototype.constructor = HTMLElement;
 
@@ -1479,18 +1626,44 @@
     // EventTarget methods
     EventTarget.prototype.addEventListener = function(type, fn, opts) {
         if (typeof fn !== "function") return;
-        if (!this.__listeners) this.__listeners = Object.create(null);
-        if (!this.__listeners[type]) this.__listeners[type] = [];
-        this.__listeners[type].push({ fn: fn, capture: normalizeCapture(opts) });
+        var store = (this === g) ? g.__borgor_listeners : (this.__listeners || (this.__listeners = Object.create(null)));
+        if (!store[type]) store[type] = [];
+        store[type].push({ fn: fn, capture: normalizeCapture(opts) });
     };
     EventTarget.prototype.removeEventListener = function(type, fn, opts) {
-        var list = this.__listeners && this.__listeners[type];
+        var store = (this === g) ? g.__borgor_listeners : this.__listeners;
+        var list = store && store[type];
         if (!list) return;
         var cap = normalizeCapture(opts);
-        this.__listeners[type] = list.filter(function(x) { return !(x.fn === fn && x.capture === cap); });
+        store[type] = list.filter(function(x) { return !(x.fn === fn && x.capture === cap); });
     };
     EventTarget.prototype.dispatchEvent = function(ev) {
-        if (typeof this.__nodeId !== "number") return true;
+        if (!ev) return true;
+        if (this === g) {
+            if (!ev.target) ev.target = g;
+            ev.currentTarget = g;
+            var wlist = (g.__borgor_listeners[ev.type] || []).slice();
+            for (var wi = 0; wi < wlist.length; wi++) {
+                wlist[wi].fn.call(g, ev);
+                if (ev._stopImmediate) break;
+            }
+            return !ev.defaultPrevented;
+        }
+        if (typeof this.__nodeId !== "number") {
+            if (!ev.target) ev.target = this;
+            ev.currentTarget = this;
+            var h = this["on" + ev.type];
+            if (typeof h === "function") h.call(this, ev);
+            var list = ((this.__listeners && this.__listeners[ev.type]) || []).slice();
+            for (var li = 0; li < list.length; li++) {
+                list[li].fn.call(this, ev);
+                if (ev._stopImmediate) break;
+            }
+            if (this === g.document && ev.bubbles && !ev.cancelBubble) {
+                EventTarget.prototype.dispatchEvent.call(g, ev);
+            }
+            return !ev.defaultPrevented;
+        }
         ev.target = this;
         const chainIds = (__borgor_ancestor_chain(this.__nodeId) || "").split(",").filter(Boolean).map(Number);
         const path = chainIds.map(wrapNode).filter(Boolean);
@@ -1531,14 +1704,15 @@
                     }
                 }
             }
-            if (!ev.cancelBubble) g.dispatchEvent(ev);
+            if (!ev.cancelBubble) EventTarget.prototype.dispatchEvent.call(g.document, ev);
         }
         return !ev.defaultPrevented;
     };
 
     // Node properties & methods
-    Object.defineProperty(Node.prototype, "ownerDocument", { get: function() { return g.document; } });
+    Object.defineProperty(Node.prototype, "ownerDocument", { configurable: true, get: function() { return g.document; } });
     Object.defineProperty(Node.prototype, "nodeType", {
+        configurable: true,
         get: function() {
             if (this.__isComment) return 8;
             if (this.__isFragment) return 11;
@@ -1546,20 +1720,23 @@
         }
     });
     Object.defineProperty(Node.prototype, "nodeName", {
+        configurable: true,
         get: function() {
             if (this.__isComment) return "#comment";
             if (this.__isFragment) return "#document-fragment";
             return typeof this.__nodeId === "number" ? nodeInfo(this.__nodeId).nodeName : "#document";
         }
     });
-    Object.defineProperty(Node.prototype, "parentNode", { get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_parent_node(this.__nodeId)) : null; } });
+    Object.defineProperty(Node.prototype, "parentNode", { configurable: true, get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_parent_node(this.__nodeId)) : null; } });
     Object.defineProperty(Node.prototype, "parentElement", {
+        configurable: true,
         get: function() {
             const p = this.parentNode;
             return p && p.nodeType === 1 ? p : null;
         }
     });
     Object.defineProperty(Node.prototype, "isConnected", {
+        configurable: true,
         get: function() {
             if (typeof this.__nodeId !== "number") return this === g.document;
             const chain = (__borgor_ancestor_chain(this.__nodeId) || "").split(",").filter(Boolean).map(Number);
@@ -1567,37 +1744,51 @@
         }
     });
     Object.defineProperty(Node.prototype, "childNodes", {
+        configurable: true,
         get: function() {
             if (typeof this.__nodeId !== "number") return [];
             const raw = __borgor_children(this.__nodeId);
             return raw ? raw.split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); }) : [];
         }
     });
-    Object.defineProperty(Node.prototype, "firstChild", { get: function() { const c = this.childNodes; return c.length ? c[0] : null; } });
-    Object.defineProperty(Node.prototype, "lastChild", { get: function() { const c = this.childNodes; return c.length ? c[c.length - 1] : null; } });
-    Object.defineProperty(Node.prototype, "previousSibling", { get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_sibling(this.__nodeId, -1)) : null; } });
-    Object.defineProperty(Node.prototype, "nextSibling", { get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_sibling(this.__nodeId, 1)) : null; } });
+    Object.defineProperty(Node.prototype, "firstChild", { configurable: true, get: function() { const c = this.childNodes; return c.length ? c[0] : null; } });
+    Object.defineProperty(Node.prototype, "lastChild", { configurable: true, get: function() { const c = this.childNodes; return c.length ? c[c.length - 1] : null; } });
+    Object.defineProperty(Node.prototype, "previousSibling", { configurable: true, get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_sibling(this.__nodeId, -1)) : null; } });
+    Object.defineProperty(Node.prototype, "nextSibling", { configurable: true, get: function() { return typeof this.__nodeId === "number" ? wrapNode(__borgor_sibling(this.__nodeId, 1)) : null; } });
     Object.defineProperty(Node.prototype, "textContent", {
+        configurable: true,
         get: function() { return typeof this.__nodeId === "number" ? __borgor_get_text(this.__nodeId) : ""; },
         set: function(v) { if (typeof this.__nodeId === "number") __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
     });
     Object.defineProperty(Node.prototype, "nodeValue", {
+        configurable: true,
         get: function() { return (this.nodeType === 3 || this.nodeType === 8) ? __borgor_get_text(this.__nodeId) : null; },
         set: function(v) { if (this.nodeType === 3 || this.nodeType === 8) __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
     });
     Object.defineProperty(CharacterData.prototype, "data", {
+        configurable: true,
         get: function() { return __borgor_get_text(this.__nodeId); },
         set: function(v) { __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
     });
     Object.defineProperty(CharacterData.prototype, "length", {
+        configurable: true,
         get: function() { return __borgor_get_text(this.__nodeId).length; }
     });
+    function fireConnected(n) {
+        if (n && n.__upgraded && !n.__connectedFired && typeof n.connectedCallback === "function" && n.isConnected) {
+            n.__connectedFired = true;
+            try { n.connectedCallback(); } catch (e) {
+                if (g.console && g.console.error) g.console.error("connectedCallback failed:", e && (e.stack || e.message || e));
+            }
+        }
+    }
     Node.prototype.appendChild = function(child) {
         if (child && typeof child.__nodeId === "number") {
             if (child.__isFragment) {
-                for (const c of child.childNodes) __borgor_append_child(this.__nodeId, c.__nodeId);
+                for (const c of child.childNodes) { __borgor_append_child(this.__nodeId, c.__nodeId); fireConnected(c); }
             } else {
                 __borgor_append_child(this.__nodeId, child.__nodeId);
+                fireConnected(child);
             }
         }
         return child;
@@ -1606,9 +1797,10 @@
         if (newNode && typeof newNode.__nodeId === "number") {
             const refId = refNode && typeof refNode.__nodeId === "number" ? refNode.__nodeId : -1;
             if (newNode.__isFragment) {
-                for (const c of newNode.childNodes) __borgor_insert_before(this.__nodeId, c.__nodeId, refId);
+                for (const c of newNode.childNodes) { __borgor_insert_before(this.__nodeId, c.__nodeId, refId); fireConnected(c); }
             } else {
                 __borgor_insert_before(this.__nodeId, newNode.__nodeId, refId);
+                fireConnected(newNode);
             }
         }
         return newNode;
@@ -1670,21 +1862,25 @@
     }
     installContainerMethods(Element.prototype);
     installContainerMethods(DocumentFragment.prototype);
+    installContainerMethods(Document.prototype);
 
     Object.defineProperty(ShadowRoot.prototype, "innerHTML", {
+        configurable: true,
         get: function() { return __borgor_get_inner_html(this.__nodeId); },
         set: function(v) { __borgor_set_html(this.__nodeId, v == null ? "" : String(v)); }
     });
     Object.defineProperty(ShadowRoot.prototype, "host", {
+        configurable: true,
         get: function() { return this.parentNode; }
     });
     ShadowRoot.prototype.mode = "open";
     ShadowRoot.prototype.adoptedStyleSheets = [];
 
     // Element properties & methods
-    Object.defineProperty(Element.prototype, "tagName", { get: function() { return nodeInfo(this.__nodeId).tagName; } });
-    Object.defineProperty(Element.prototype, "localName", { get: function() { return nodeInfo(this.__nodeId).tagName.toLowerCase(); } });
+    Object.defineProperty(Element.prototype, "tagName", { configurable: true, get: function() { return nodeInfo(this.__nodeId).tagName; } });
+    Object.defineProperty(Element.prototype, "localName", { configurable: true, get: function() { return nodeInfo(this.__nodeId).tagName.toLowerCase(); } });
     Object.defineProperty(Element.prototype, "nextElementSibling", {
+        configurable: true,
         get: function() {
             var cur = this.nextSibling;
             while (cur && cur.nodeType !== 1) cur = cur.nextSibling;
@@ -1692,6 +1888,7 @@
         }
     });
     Object.defineProperty(Element.prototype, "previousElementSibling", {
+        configurable: true,
         get: function() {
             var cur = this.previousSibling;
             while (cur && cur.nodeType !== 1) cur = cur.previousSibling;
@@ -1699,21 +1896,26 @@
         }
     });
     Object.defineProperty(Element.prototype, "innerHTML", {
+        configurable: true,
         get: function() { return __borgor_get_inner_html(this.__nodeId); },
         set: function(v) { __borgor_set_html(this.__nodeId, v == null ? "" : String(v)); }
     });
     Object.defineProperty(Element.prototype, "outerHTML", {
+        configurable: true,
         get: function() { return __borgor_get_outer_html(this.__nodeId); }
     });
     Object.defineProperty(Element.prototype, "id", {
+        configurable: true,
         get: function() { return __borgor_get_attr(this.__nodeId, "id") || ""; },
         set: function(v) { __borgor_set_attr(this.__nodeId, "id", String(v)); }
     });
     Object.defineProperty(Element.prototype, "className", {
+        configurable: true,
         get: function() { return __borgor_get_attr(this.__nodeId, "class") || ""; },
         set: function(v) { __borgor_set_attr(this.__nodeId, "class", String(v)); }
     });
     Object.defineProperty(Element.prototype, "attributes", {
+        configurable: true,
         get: function() {
             try {
                 var obj = JSON.parse(__borgor_list_attrs(this.__nodeId));
@@ -1943,18 +2145,22 @@
 
     // HTMLElement specific properties & methods
     Object.defineProperty(HTMLElement.prototype, "innerText", {
+        configurable: true,
         get: function() { return __borgor_get_text(this.__nodeId); },
         set: function(v) { __borgor_set_text(this.__nodeId, v == null ? "" : String(v)); }
     });
     Object.defineProperty(HTMLElement.prototype, "value", {
+        configurable: true,
         get: function() { return __borgor_get_form_value(this.__nodeId); },
         set: function(v) { __borgor_set_form_value(this.__nodeId, String(v)); }
     });
     Object.defineProperty(HTMLElement.prototype, "width", {
+        configurable: true,
         get: function() { const v = __borgor_get_attr(this.__nodeId, "width"); return v ? Number(v) : 300; },
         set: function(v) { __borgor_set_attr(this.__nodeId, "width", String(v)); }
     });
     Object.defineProperty(HTMLElement.prototype, "height", {
+        configurable: true,
         get: function() { const v = __borgor_get_attr(this.__nodeId, "height"); return v ? Number(v) : 150; },
         set: function(v) { __borgor_set_attr(this.__nodeId, "height", String(v)); }
     });
@@ -2003,10 +2209,12 @@
         });
     });
     Object.defineProperty(HTMLElement.prototype, "tabIndex", {
+        configurable: true,
         get: function() { var v = __borgor_get_attr(this.__nodeId, "tabindex"); return v != null ? Number(v) : -1; },
         set: function(v) { __borgor_set_attr(this.__nodeId, "tabindex", String(v)); }
     });
     Object.defineProperty(HTMLElement.prototype, "content", {
+        configurable: true,
         get: function() {
             if (this.tagName === "TEMPLATE") {
                 var frag = g.document.createDocumentFragment();
@@ -2018,6 +2226,7 @@
         }
     });
     Object.defineProperty(HTMLElement.prototype, "sheet", {
+        configurable: true,
         get: function() {
             if (this.tagName === "STYLE" || this.tagName === "LINK") {
                 if (!this.__sheet) {
@@ -2036,12 +2245,12 @@
             return null;
         }
     });
-    Object.defineProperty(HTMLElement.prototype, "offsetWidth", { get: function() { return Math.round(this.getBoundingClientRect().width); } });
-    Object.defineProperty(HTMLElement.prototype, "offsetHeight", { get: function() { return Math.round(this.getBoundingClientRect().height); } });
-    Object.defineProperty(HTMLElement.prototype, "offsetLeft", { get: function() { return Math.round(this.getBoundingClientRect().x); } });
-    Object.defineProperty(HTMLElement.prototype, "offsetTop", { get: function() { return Math.round(this.getBoundingClientRect().y); } });
-    Object.defineProperty(HTMLElement.prototype, "clientWidth", { get: function() { return Math.round(this.getBoundingClientRect().width); } });
-    Object.defineProperty(HTMLElement.prototype, "clientHeight", { get: function() { return Math.round(this.getBoundingClientRect().height); } });
+    Object.defineProperty(HTMLElement.prototype, "offsetWidth", { configurable: true, get: function() { return Math.round(this.getBoundingClientRect().width); } });
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get: function() { return Math.round(this.getBoundingClientRect().height); } });
+    Object.defineProperty(HTMLElement.prototype, "offsetLeft", { configurable: true, get: function() { return Math.round(this.getBoundingClientRect().x); } });
+    Object.defineProperty(HTMLElement.prototype, "offsetTop", { configurable: true, get: function() { return Math.round(this.getBoundingClientRect().y); } });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: function() { return Math.round(this.getBoundingClientRect().width); } });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: function() { return Math.round(this.getBoundingClientRect().height); } });
     HTMLElement.prototype.focus = function() {};
     HTMLElement.prototype.blur = function() {};
     HTMLElement.prototype.click = function() {
@@ -2058,14 +2267,36 @@
     };
     HTMLElement.prototype.play = function() { __borgor_media_cmd(this.__nodeId, "play"); return Promise.resolve(); };
     HTMLElement.prototype.pause = function() { __borgor_media_cmd(this.__nodeId, "pause"); };
+    HTMLElement.prototype.canPlayType = function(type) {
+        var t = String(type || "").toLowerCase();
+        if (/^(video\/(mp4|webm|ogg)|audio\/(mpeg|mp3|mp4|ogg|webm|wav|flac|aac))/.test(t)) return "maybe";
+        return "";
+    };
+    HTMLElement.prototype.load = function() {};
     HTMLElement.prototype.requestFullscreen = function() { __borgor_media_cmd(this.__nodeId, "fullscreen"); return Promise.resolve(); };
     HTMLElement.prototype.submit = function() { __borgor_submit_form(this.__nodeId); };
 
+    function CDATASection() {}
+    CDATASection.prototype = Object.create(Text.prototype);
+    CDATASection.prototype.constructor = CDATASection;
+    function ProcessingInstruction() {}
+    ProcessingInstruction.prototype = Object.create(CharacterData.prototype);
+    ProcessingInstruction.prototype.constructor = ProcessingInstruction;
+    function DocumentType() {}
+    DocumentType.prototype = Object.create(Node.prototype);
+    DocumentType.prototype.constructor = DocumentType;
+    function Attr() {}
+    Attr.prototype = Object.create(Node.prototype);
+    Attr.prototype.constructor = Attr;
     g.EventTarget = EventTarget;
     g.Node = Node;
     g.CharacterData = CharacterData;
     g.Text = Text;
     g.Comment = Comment;
+    g.CDATASection = CDATASection;
+    g.ProcessingInstruction = ProcessingInstruction;
+    g.DocumentType = DocumentType;
+    g.Attr = Attr;
     g.DocumentFragment = DocumentFragment;
     g.ShadowRoot = ShadowRoot;
     g.Element = Element;
@@ -2074,18 +2305,40 @@
     g.Document = Document;
     g.HTMLDocument = HTMLDocument;
     ["HTMLTemplateElement", "HTMLImageElement", "HTMLScriptElement", "HTMLLinkElement", "HTMLStyleElement",
-     "HTMLCanvasElement", "HTMLVideoElement", "HTMLAudioElement", "HTMLInputElement", "HTMLFormElement",
-     "HTMLAnchorElement", "HTMLButtonElement", "HTMLDivElement", "HTMLSpanElement", "HTMLIFrameElement"].forEach(function(name) {
+     "HTMLCanvasElement", "HTMLMediaElement", "HTMLVideoElement", "HTMLAudioElement", "HTMLInputElement",
+     "HTMLFormElement", "HTMLAnchorElement", "HTMLButtonElement", "HTMLDivElement", "HTMLSpanElement",
+     "HTMLIFrameElement", "HTMLUnknownElement", "HTMLSlotElement", "HTMLMetaElement", "HTMLBodyElement",
+     "HTMLHtmlElement", "HTMLHeadElement", "HTMLTitleElement", "HTMLHeadingElement", "HTMLParagraphElement",
+     "HTMLPreElement", "HTMLUListElement", "HTMLOListElement", "HTMLLIElement", "HTMLDListElement",
+     "HTMLTableElement", "HTMLTableRowElement", "HTMLTableCellElement", "HTMLTableSectionElement",
+     "HTMLSelectElement", "HTMLOptionElement", "HTMLTextAreaElement", "HTMLLabelElement",
+     "HTMLFieldSetElement", "HTMLLegendElement", "HTMLSourceElement", "HTMLTrackElement",
+     "HTMLPictureElement", "HTMLObjectElement", "HTMLEmbedElement", "HTMLDetailsElement",
+     "HTMLDialogElement", "HTMLTimeElement", "HTMLDataElement", "HTMLQuoteElement", "HTMLModElement",
+     "HTMLBRElement", "HTMLHRElement"].forEach(function(name) {
         function SubEl() {}
         SubEl.prototype = Object.create(HTMLElement.prototype);
         SubEl.prototype.constructor = SubEl;
         g[name] = SubEl;
+    });
+    ["SVGSVGElement", "SVGPathElement", "SVGGElement", "SVGTextElement", "SVGCircleElement",
+     "SVGRectElement", "SVGLineElement", "SVGPolygonElement", "SVGPolylineElement", "SVGUseElement",
+     "SVGDefsElement"].forEach(function(name) {
+        function SubSvg() {}
+        SubSvg.prototype = Object.create(SVGElement.prototype);
+        SubSvg.prototype.constructor = SubSvg;
+        g[name] = SubSvg;
     });
     g.Image = function(w, h) {
         const img = g.document.createElement("img");
         if (w != null) img.width = w;
         if (h != null) img.height = h;
         return img;
+    };
+    g.Audio = function(src) {
+        const a = g.document.createElement("audio");
+        if (src != null) a.src = src;
+        return a;
     };
 
     g.CSSStyleSheet = g.CSSStyleSheet || function() {
@@ -2344,7 +2597,12 @@
         getElementsByClassName: function(cls) {
             return __borgor_query_all("." + String(cls).trim().replace(/\s+/g, ".")).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); });
         },
-        createElement: function(tag) { return wrapNode(__borgor_create_element(String(tag))); },
+        createElement: function(tag) {
+            var created = wrapNode(__borgor_create_element(String(tag)));
+            var lt = String(tag).toLowerCase();
+            if (lt.indexOf("-") > 0 && g.__borgor_upgrade_element) g.__borgor_upgrade_element(created, lt);
+            return created;
+        },
         createElementNS: function(_ns, tag) { return wrapNode(__borgor_create_element(String(tag))); },
         createTextNode: function(txt) { return wrapNode(__borgor_create_text(String(txt))); },
         createComment: function(_txt) {
@@ -2375,15 +2633,25 @@
             return new g.Event("", { bubbles: false, cancelable: false });
         },
         adoptNode: function(n) { return n; },
-        importNode: function(n, deep) { return n && n.cloneNode ? n.cloneNode(deep) : n; },
-        addEventListener: g.addEventListener,
-        removeEventListener: g.removeEventListener,
-        dispatchEvent: g.dispatchEvent
+        importNode: function(n, deep) { return n && n.cloneNode ? n.cloneNode(deep) : n; }
     });
     Object.defineProperty(Node.prototype, "baseURI", {
+        configurable: true,
         get: function() { return __borgor_get_url(); }
     });
     g.Window = g.Window || function() {};
+    g.Window.prototype = Object.create(EventTarget.prototype);
+    g.Window.prototype.constructor = g.Window;
+    g.Window.prototype.addEventListener = EventTarget.prototype.addEventListener;
+    g.Window.prototype.removeEventListener = EventTarget.prototype.removeEventListener;
+    g.Window.prototype.dispatchEvent = EventTarget.prototype.dispatchEvent;
+    try {
+        Object.setPrototypeOf(g, g.Window.prototype);
+    } catch (_e) {
+        g.addEventListener = EventTarget.prototype.addEventListener;
+        g.removeEventListener = EventTarget.prototype.removeEventListener;
+        g.dispatchEvent = EventTarget.prototype.dispatchEvent;
+    }
     g.Navigator = g.Navigator || function() {};
     g.Location = g.Location || function() {};
     g.History = g.History || function() {};
@@ -2391,20 +2659,30 @@
     g.HTMLCollection = g.HTMLCollection || Array;
 
     Object.defineProperties(g.document, {
-        ownerDocument: { get: function() { return g.document; } },
-        title: { get: function() { return __borgor_get_title(); }, set: function(v) { __borgor_set_title(String(v)); } },
-        URL: { get: function() { return __borgor_get_url(); } },
-        documentURI: { get: function() { return __borgor_get_url(); } },
-        baseURI: { get: function() { return __borgor_get_url(); } },
-        domain: { get: function() { return g.location.hostname; } },
-        referrer: { get: function() { return ""; } },
-        body: { get: function() { return wrapNode(__borgor_query("body")); } },
-        head: { get: function() { return wrapNode(__borgor_query("head")); } },
-        documentElement: { get: function() { return wrapNode(__borgor_query("html")); } },
-        scrollingElement: { get: function() { return wrapNode(__borgor_query("html")); } },
-        activeElement: { get: function() { return wrapNode(__borgor_query("body")); } },
-        scripts: { get: function() { return g.document.querySelectorAll("script"); } }
+        ownerDocument: { configurable: true, get: function() { return g.document; } },
+        title: { configurable: true, get: function() { return __borgor_get_title(); }, set: function(v) { __borgor_set_title(String(v)); } },
+        URL: { configurable: true, get: function() { return __borgor_get_url(); } },
+        documentURI: { configurable: true, get: function() { return __borgor_get_url(); } },
+        baseURI: { configurable: true, get: function() { return __borgor_get_url(); } },
+        domain: { configurable: true, get: function() { return g.location.hostname; } },
+        referrer: { configurable: true, get: function() { return ""; } },
+        body: { configurable: true, get: function() { return wrapNode(__borgor_query("body")); } },
+        head: { configurable: true, get: function() { return wrapNode(__borgor_query("head")); } },
+        documentElement: { configurable: true, get: function() { return wrapNode(__borgor_query("html")); } },
+        scrollingElement: { configurable: true, get: function() { return wrapNode(__borgor_query("html")); } },
+        activeElement: { configurable: true, get: function() { return wrapNode(__borgor_query("body")); } },
+        scripts: { configurable: true, get: function() { return g.document.querySelectorAll("script"); } },
+        children: { configurable: true, get: function() { var h = wrapNode(__borgor_query("html")); return h ? [h] : []; } },
+        firstElementChild: { configurable: true, get: function() { return wrapNode(__borgor_query("html")); } },
+        lastElementChild: { configurable: true, get: function() { return wrapNode(__borgor_query("html")); } },
+        childElementCount: { configurable: true, get: function() { return __borgor_query("html") >= 0 ? 1 : 0; } },
+        location: { configurable: true, get: function() { return g.location; } },
+        defaultView: { configurable: true, get: function() { return g; } }
     });
+    g.document.getElementsByName = function(name) {
+        return g.document.querySelectorAll("[name=\"" + String(name).replace(/"/g, "\\\"") + "\"]");
+    };
+    g.document.getElementsByTagNameNS = function(_ns, tag) { return g.document.getElementsByTagName(tag); };
 
     g.__borgor_modules = Object.create(null);
 })(globalThis);

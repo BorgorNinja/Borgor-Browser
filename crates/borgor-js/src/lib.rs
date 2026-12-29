@@ -569,7 +569,22 @@ impl JsSession {
                 rooted!(&in(cx) let mut exc = UndefinedValue());
                 let err_msg = if JS_GetPendingException(cx, exc.handle_mut()) {
                     JS_ClearPendingException(cx);
-                    js_value_to_string(cx, exc.handle())
+                    let base = js_value_to_string(cx, exc.handle());
+                    if exc.get().is_object() {
+                        rooted!(&in(cx) let obj = exc.get().to_object());
+                        rooted!(&in(cx) let mut stack_val = UndefinedValue());
+                        if JS_GetProperty(cx, obj.handle(), c"stack".as_ptr(), stack_val.handle_mut())
+                            && !stack_val.get().is_undefined()
+                            && !stack_val.get().is_null()
+                        {
+                            let st = js_value_to_string(cx, stack_val.handle());
+                            if st.trim().is_empty() { base } else { format!("{base}\n{st}") }
+                        } else {
+                            base
+                        }
+                    } else {
+                        base
+                    }
                 } else {
                     "Uncaught JavaScript error".to_string()
                 };
@@ -602,7 +617,7 @@ impl JsSession {
         }
         if metrics_changed {
             let _ = self.evaluate_raw(
-                "if (globalThis.__borgor_flush_resize_observers) globalThis.__borgor_flush_resize_observers();",
+                "if (globalThis.__borgor_flush_resize_observers) globalThis.__borgor_flush_resize_observers(); if (globalThis.__borgor_flush_intersection_observers) globalThis.__borgor_flush_intersection_observers();",
                 "borgor://resize.js",
             );
         }
@@ -868,7 +883,22 @@ unsafe fn take_pending_exception(cx: &mut JSContext) -> String {
         rooted!(&in(cx) let mut exc = UndefinedValue());
         if JS_GetPendingException(cx, exc.handle_mut()) {
             JS_ClearPendingException(cx);
-            js_value_to_string(cx, exc.handle())
+            let base = js_value_to_string(cx, exc.handle());
+            if exc.get().is_object() {
+                rooted!(&in(cx) let obj = exc.get().to_object());
+                rooted!(&in(cx) let mut stack_val = UndefinedValue());
+                if JS_GetProperty(cx, obj.handle(), c"stack".as_ptr(), stack_val.handle_mut())
+                    && !stack_val.get().is_undefined()
+                    && !stack_val.get().is_null()
+                {
+                    let st = js_value_to_string(cx, stack_val.handle());
+                    if st.trim().is_empty() { base } else { format!("{base}\n{st}") }
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
         } else {
             "Uncaught JavaScript module error".to_string()
         }

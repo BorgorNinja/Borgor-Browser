@@ -303,6 +303,49 @@ impl CanvasSurface {
                     "data": slice,
                 })).unwrap_or_default());
             }
+            "putImageData" => {
+                let dx = f("x", 0.0).round() as i32;
+                let dy = f("y", 0.0).round() as i32;
+                let iw = v.get("w").and_then(|x| x.as_u64()).unwrap_or(0) as i32;
+                let ih = v.get("h").and_then(|x| x.as_u64()).unwrap_or(0) as i32;
+                if let Some(arr) = v.get("data").and_then(|x| x.as_array())
+                    && iw > 0
+                    && ih > 0
+                {
+                    let dst = self.pixmap.data_mut();
+                    let cw = self.width as i32;
+                    let ch = self.height as i32;
+                    for row in 0..ih {
+                        let py = dy + row;
+                        if py < 0 || py >= ch {
+                            continue;
+                        }
+                        for col in 0..iw {
+                            let px = dx + col;
+                            if px < 0 || px >= cw {
+                                continue;
+                            }
+                            let src_idx = ((row * iw + col) * 4) as usize;
+                            if src_idx + 3 >= arr.len() {
+                                break;
+                            }
+                            let r = arr[src_idx].as_u64().unwrap_or(0).min(255) as u8;
+                            let g = arr[src_idx + 1].as_u64().unwrap_or(0).min(255) as u8;
+                            let b = arr[src_idx + 2].as_u64().unwrap_or(0).min(255) as u8;
+                            let a = arr[src_idx + 3].as_u64().unwrap_or(255).min(255) as u8;
+                            let af = a as f32 / 255.0;
+                            let dst_idx = ((py * cw + px) * 4) as usize;
+                            if dst_idx + 3 < dst.len() {
+                                dst[dst_idx] = (r as f32 * af).round() as u8;
+                                dst[dst_idx + 1] = (g as f32 * af).round() as u8;
+                                dst[dst_idx + 2] = (b as f32 * af).round() as u8;
+                                dst[dst_idx + 3] = a;
+                            }
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
             _ => {}
         }
         None
