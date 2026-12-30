@@ -14,6 +14,11 @@ pub struct LaunchOptions {
     pub ephemeral_profile: bool,
     pub headless_check: bool,
     pub sandbox: bool,
+    pub screenshot_path: Option<PathBuf>,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub screenshot_timeout_ms: u64,
+    pub screenshot_settle_ms: u64,
     pub data_dir: Option<PathBuf>,
     pub bookmarks_file: PathBuf,
     pub settings_file: PathBuf,
@@ -29,6 +34,11 @@ impl Default for LaunchOptions {
             ephemeral_profile: false,
             headless_check: false,
             sandbox: false,
+            screenshot_path: None,
+            viewport_width: 1280,
+            viewport_height: 800,
+            screenshot_timeout_ms: 18_000,
+            screenshot_settle_ms: 2_000,
             data_dir: Some(default_profile_dir()),
             bookmarks_file: default_bookmarks_path(),
             settings_file: default_settings_path(),
@@ -64,6 +74,40 @@ where
             "--ephemeral" => {
                 opts.ephemeral_profile = true;
                 opts.data_dir = None;
+            }
+            "--screenshot" => {
+                let value = iter.next().ok_or("--screenshot requires an output PNG path")?;
+                opts.screenshot_path = Some(PathBuf::from(value));
+                opts.ephemeral_profile = true;
+                opts.data_dir = None;
+            }
+            "--width" => {
+                let value = iter.next().ok_or("--width requires a pixel value")?;
+                opts.viewport_width = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --width value: {value}"))?
+                    .clamp(320, 3840);
+            }
+            "--height" => {
+                let value = iter.next().ok_or("--height requires a pixel value")?;
+                opts.viewport_height = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --height value: {value}"))?
+                    .clamp(240, 2160);
+            }
+            "--timeout-ms" => {
+                let value = iter.next().ok_or("--timeout-ms requires a millisecond value")?;
+                opts.screenshot_timeout_ms = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --timeout-ms value: {value}"))?
+                    .clamp(1_000, 120_000);
+            }
+            "--settle-ms" => {
+                let value = iter.next().ok_or("--settle-ms requires a millisecond value")?;
+                opts.screenshot_settle_ms = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --settle-ms value: {value}"))?
+                    .clamp(200, 30_000);
             }
             "--url" => {
                 let value = iter.next().ok_or("--url requires a value")?;
@@ -115,6 +159,11 @@ pub fn print_usage() {
            --dark               Start in dark mode\n\
            --light              Start in light mode\n\
            --software-render    Force CPU software renderer instead of WebRender GPU\n\
+           --screenshot <PATH>  Headlessly render URL and save a PNG screenshot, then exit\n\
+           --width <PX>         Viewport width for --screenshot (default: 1280)\n\
+           --height <PX>        Viewport height for --screenshot (default: 800)\n\
+           --timeout-ms <MS>    Max load timeout for --screenshot (default: 18000)\n\
+           --settle-ms <MS>     Quiet settle duration after load for --screenshot (default: 2000)\n\
            --ephemeral          Use temporary session storage\n\
            --data-dir <PATH>    Custom session/start-page directory\n\
            --bookmarks <PATH>   Bookmarks JSON file path\n\
@@ -147,5 +196,32 @@ mod tests {
             .unwrap();
         assert!(opts.ephemeral_profile);
         assert!(opts.data_dir.is_none());
+    }
+
+    #[test]
+    fn parses_headless_screenshot_options() {
+        let opts = parse_cli_args([
+            "borgor-browser",
+            "--screenshot",
+            "/tmp/out.png",
+            "--width",
+            "1024",
+            "--height",
+            "640",
+            "--timeout-ms",
+            "12000",
+            "--settle-ms",
+            "1500",
+            "rust-lang.org",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(opts.screenshot_path, Some(PathBuf::from("/tmp/out.png")));
+        assert_eq!(opts.viewport_width, 1024);
+        assert_eq!(opts.viewport_height, 640);
+        assert_eq!(opts.screenshot_timeout_ms, 12_000);
+        assert_eq!(opts.screenshot_settle_ms, 1_500);
+        assert!(opts.ephemeral_profile);
+        assert_eq!(opts.initial_url.as_deref(), Some("https://rust-lang.org"));
     }
 }

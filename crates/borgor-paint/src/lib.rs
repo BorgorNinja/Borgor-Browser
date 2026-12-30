@@ -552,12 +552,102 @@ pub fn render_to_rgba(
                 _ => {}
             }
 
-            let max_bw = bx.border.iter().copied().fold(0.0f32, f32::max);
-            if max_bw > 0.0 {
-                let mut bc = bx.border_colors[0];
-                bc.a = ((bc.a as f32) * bx.opacity).round() as u8;
-                if !bc.is_transparent() {
-                    stroke_rect(&mut pixmap, sx, sy, sw, sh, max_bw, bc);
+            let has_border = bx.border.iter().any(|&bw| bw > 0.0);
+            if has_border {
+                let mut colors = bx.border_colors;
+                for c in &mut colors {
+                    c.a = ((c.a as f32) * bx.opacity).round() as u8;
+                }
+                let uniform_bw = (bx.border[0] - bx.border[1]).abs() < 0.1
+                    && (bx.border[0] - bx.border[2]).abs() < 0.1
+                    && (bx.border[0] - bx.border[3]).abs() < 0.1
+                    && bx.border[0] > 0.0;
+                let uniform_col =
+                    colors[0] == colors[1] && colors[0] == colors[2] && colors[0] == colors[3];
+                let has_radius = bx.border_radii.iter().any(|&r| r > 0.5);
+                if uniform_bw && uniform_col && has_radius && !colors[0].is_transparent() {
+                    let bw = bx.border[0];
+                    let half = bw * 0.5;
+                    let radii = [
+                        (bx.border_radii[0] - half).max(0.0),
+                        (bx.border_radii[1] - half).max(0.0),
+                        (bx.border_radii[2] - half).max(0.0),
+                        (bx.border_radii[3] - half).max(0.0),
+                    ];
+                    if let Some(path) = rounded_rect_path(
+                        sx + half,
+                        sy + half,
+                        (sw - bw).max(0.5),
+                        (sh - bw).max(0.5),
+                        radii,
+                    ) {
+                        let mut paint = Paint::default();
+                        paint.set_color(to_skia_color(colors[0]));
+                        paint.anti_alias = true;
+                        let stroke = tiny_skia::Stroke {
+                            width: bw,
+                            ..Default::default()
+                        };
+                        pixmap.stroke_path(
+                            &path,
+                            &paint,
+                            &stroke,
+                            Transform::identity(),
+                            mask_ref,
+                        );
+                    }
+                } else {
+                    // Top, right, bottom, left
+                    if bx.border[0] > 0.0 && !colors[0].is_transparent() {
+                        fill_rounded_rect_masked(
+                            &mut pixmap,
+                            sx,
+                            sy,
+                            sw,
+                            bx.border[0].min(sh),
+                            0.0,
+                            colors[0],
+                            mask_ref,
+                        );
+                    }
+                    if bx.border[2] > 0.0 && !colors[2].is_transparent() {
+                        let bh = bx.border[2].min(sh);
+                        fill_rounded_rect_masked(
+                            &mut pixmap,
+                            sx,
+                            sy + sh - bh,
+                            sw,
+                            bh,
+                            0.0,
+                            colors[2],
+                            mask_ref,
+                        );
+                    }
+                    if bx.border[3] > 0.0 && !colors[3].is_transparent() {
+                        fill_rounded_rect_masked(
+                            &mut pixmap,
+                            sx,
+                            sy,
+                            bx.border[3].min(sw),
+                            sh,
+                            0.0,
+                            colors[3],
+                            mask_ref,
+                        );
+                    }
+                    if bx.border[1] > 0.0 && !colors[1].is_transparent() {
+                        let bw = bx.border[1].min(sw);
+                        fill_rounded_rect_masked(
+                            &mut pixmap,
+                            sx + sw - bw,
+                            sy,
+                            bw,
+                            sh,
+                            0.0,
+                            colors[1],
+                            mask_ref,
+                        );
+                    }
                 }
             }
         } else {
@@ -700,6 +790,57 @@ pub fn render_to_rgba(
     }
 
     pixmap.take()
+}
+
+/// Encode an RGBA pixel buffer (unpremultiplying any translucent pixels) to a
+/// PNG file on disk using fast lossless compression.
+pub fn save_rgba_png(
+    path: &std::path::Path,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Screenshot dimensions overflow".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA buffer length mismatch: got {}, expected {expected}",
+            rgba.len()
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating output directory {}: {e}", parent.display()))?;
+    }
+    let mut straight = rgba.to_vec();
+    for px in straight.as_chunks_mut::<4>().0 {
+        let a = px[3] as u16;
+        if a > 0 && a < 255 {
+            px[0] = ((px[0] as u16 * 255) / a).min(255) as u8;
+            px[1] = ((px[1] as u16 * 255) / a).min(255) as u8;
+            px[2] = ((px[2] as u16 * 255) / a).min(255) as u8;
+        }
+    }
+    let file = std::fs::File::create(path)
+        .map_err(|e| format!("Failed creating PNG {}: {e}", path.display()))?;
+    let writer = std::io::BufWriter::new(file);
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        writer,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    );
+    image::ImageEncoder::write_image(
+        encoder,
+        &straight,
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|e| format!("Failed encoding PNG {}: {e}", path.display()))
 }
 
 struct WrNotifier {

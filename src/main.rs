@@ -25,6 +25,16 @@ fn main() {
         return;
     }
 
+    if options.screenshot_path.is_some() {
+        match borgor_browser::screenshot::run_headless_screenshot(&options) {
+            Ok(()) => process::exit(0),
+            Err(err) => {
+                eprintln!("Screenshot error: {err}");
+                process::exit(1);
+            }
+        }
+    }
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Borgor Browser")
