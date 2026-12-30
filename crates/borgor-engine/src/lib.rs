@@ -2008,12 +2008,17 @@ fn relayout_tab(ctx: &mut EngineContext, idx: usize) {
         tab.external_css.extend(fetched);
     }
 
-    // Fetch any newly injected <img> elements
+    // Fetch any newly injected <img> elements (deduplicated so repeated avatars don't starve later modal images)
+    let mut seen_img_urls: HashSet<String> = HashSet::new();
     let missing_imgs: Vec<String> = doc_snapshot
         .collect_image_urls()
         .into_iter()
-        .filter(|u| !tab.images.contains_key(u) && !tab.failed_image_urls.contains(u))
-        .take(32)
+        .filter(|u| {
+            !tab.images.contains_key(u)
+                && !tab.failed_image_urls.contains(u)
+                && seen_img_urls.insert(u.clone())
+        })
+        .take(96)
         .collect();
     if !missing_imgs.is_empty() {
         let mut net_imgs = Vec::new();
@@ -2065,20 +2070,35 @@ fn relayout_tab(ctx: &mut EngineContext, idx: usize) {
     };
     let styled = StyledDocument::compute(&doc_snapshot, &css_refs, &style_cfg);
 
-    let missing_fonts: Vec<String> = styled
-        .font_faces
-        .iter()
-        .map(|ff| ff.url.clone())
-        .filter(|u| !ctx.loaded_font_urls.contains(u))
-        .take(8)
-        .collect();
+    let mut seen_font_urls: HashSet<String> = HashSet::new();
+    let mut missing_font_specs: HashMap<String, borgor_fonts::WebFontDescriptor> = HashMap::new();
+    let mut missing_fonts: Vec<String> = Vec::new();
+    for ff in &styled.font_faces {
+        if missing_fonts.len() >= 24 {
+            break;
+        }
+        if ctx.loaded_font_urls.contains(&ff.url) || !seen_font_urls.insert(ff.url.clone()) {
+            continue;
+        }
+        missing_font_specs.insert(
+            ff.url.clone(),
+            borgor_fonts::WebFontDescriptor {
+                family: Some(ff.family.clone()),
+                weight: ff.weight,
+                italic: ff.italic,
+            },
+        );
+        missing_fonts.push(ff.url.clone());
+    }
     if !missing_fonts.is_empty() {
         for (u, res) in ctx.net.fetch_many(&missing_fonts) {
+            let desc = missing_font_specs.remove(&u);
             ctx.loaded_font_urls.insert(u);
             if let Ok(r) = res
                 && !r.bytes.is_empty()
             {
-                ctx.layout_engine.register_font_bytes(r.bytes);
+                ctx.layout_engine
+                    .register_webfont_bytes(&r.bytes, desc.as_ref());
             }
         }
     }
@@ -2100,7 +2120,7 @@ fn relayout_tab(ctx: &mut EngineContext, idx: usize) {
         .cloned()
         .collect::<HashSet<_>>()
         .into_iter()
-        .take(32)
+        .take(64)
         .collect();
     if !missing_bg_imgs.is_empty() {
         let img_map = Arc::make_mut(&mut tab.images);

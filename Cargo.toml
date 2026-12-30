@@ -3,6 +3,7 @@ members = [
     "crates/borgor-net",
     "crates/borgor-dom",
     "crates/borgor-style",
+    "crates/borgor-fonts",
     "crates/borgor-layout",
     "crates/borgor-paint",
     "crates/borgor-js",

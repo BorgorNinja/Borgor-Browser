@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 app_units = "0.7.8"
 borgor-dom = { path = "../borgor-dom" }
+borgor-fonts = { path = "../borgor-fonts" }
 borgor-style = { path = "../borgor-style" }
 fontique = { version = "0.11.1", features = ["fontconfig-dlopen"] }
 parley = "0.11.0"

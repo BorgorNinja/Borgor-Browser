@@ -285,6 +285,70 @@ pub enum TextTransformMode {
     Capitalize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ObjectFitMode {
+    #[default]
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PositionOffset {
+    pub frac: f32,
+    pub px: f32,
+}
+
+impl PositionOffset {
+    pub const ZERO: Self = Self { frac: 0.0, px: 0.0 };
+    pub const CENTER: Self = Self { frac: 0.5, px: 0.0 };
+
+    #[inline]
+    pub fn resolve(self, basis: f32) -> f32 {
+        basis * self.frac + self.px
+    }
+}
+
+impl Default for PositionOffset {
+    fn default() -> Self {
+        Self::CENTER
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum BackgroundSizeMode {
+    #[default]
+    Auto,
+    Cover,
+    Contain,
+    Explicit {
+        width: Option<PositionOffset>,
+        height: Option<PositionOffset>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BackgroundRepeatMode {
+    pub repeat_x: bool,
+    pub repeat_y: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorderStyleKind {
+    #[default]
+    None,
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedShadow {
     pub offset_x: f32,
@@ -301,10 +365,21 @@ pub struct LinearGradientSpec {
     pub stops: Vec<(f32, RgbaColor)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+pub struct RadialGradientSpec {
+    pub center_x: PositionOffset,
+    pub center_y: PositionOffset,
+    pub is_circle: bool,
+    pub stops: Vec<(f32, RgbaColor)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct FontFaceSpec {
     pub family: String,
     pub url: String,
+    pub weight: Option<f32>,
+    pub italic: Option<bool>,
+    pub is_latin_preferred: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -723,7 +798,7 @@ impl ResolvedNodeStyle {
 
     pub fn background_linear_gradient(&self) -> Option<LinearGradientSpec> {
         use style::values::computed::image::LineDirection;
-        use style::values::generics::image::{GenericGradient, GenericGradientItem, GenericImage};
+        use style::values::generics::image::{GenericGradient, GenericImage};
         use style::values::specified::position::{
             HorizontalPositionKeyword, VerticalPositionKeyword,
         };
@@ -747,66 +822,239 @@ impl ResolvedNodeStyle {
                         (HorizontalPositionKeyword::Left, VerticalPositionKeyword::Top) => 315.0,
                     },
                 };
-                let mut raw_stops: Vec<(Option<f32>, RgbaColor)> = Vec::new();
-                for item in items.iter() {
-                    match item {
-                        GenericGradientItem::SimpleColorStop(c) => {
-                            raw_stops.push((
-                                None,
-                                RgbaColor::from_stylo_srgb(&c.resolve_to_absolute(&current)),
-                            ));
-                        }
-                        GenericGradientItem::ComplexColorStop { color, position } => {
-                            let pos = position.percentage_relative_to(Length::new(1.0)).px();
-                            raw_stops.push((
-                                Some(pos.clamp(0.0, 1.0)),
-                                RgbaColor::from_stylo_srgb(
-                                    &color.resolve_to_absolute(&current),
-                                ),
-                            ));
-                        }
-                        GenericGradientItem::InterpolationHint(_) => {}
-                    }
-                }
-                if raw_stops.len() >= 2 {
-                    let last = raw_stops.len() - 1;
-                    if raw_stops[0].0.is_none() {
-                        raw_stops[0].0 = Some(0.0);
-                    }
-                    if raw_stops[last].0.is_none() {
-                        raw_stops[last].0 = Some(1.0);
-                    }
-                    let mut i = 0;
-                    while i < raw_stops.len() {
-                        if raw_stops[i].0.is_none() {
-                            let start_idx = i - 1;
-                            let mut end_idx = i + 1;
-                            while end_idx < raw_stops.len() && raw_stops[end_idx].0.is_none() {
-                                end_idx += 1;
-                            }
-                            let p0 = raw_stops[start_idx].0.unwrap_or(0.0);
-                            let p1 = raw_stops[end_idx].0.unwrap_or(1.0);
-                            let span = (end_idx - start_idx) as f32;
-                            for (offset, stop) in raw_stops[start_idx + 1..end_idx].iter_mut().enumerate() {
-                                let k = start_idx + 1 + offset;
-                                let t = (k - start_idx) as f32 / span;
-                                stop.0 = Some(p0 + (p1 - p0) * t);
-                            }
-                            i = end_idx;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    let stops = raw_stops
-                        .into_iter()
-                        .map(|(p, c)| (p.unwrap_or(0.0).clamp(0.0, 1.0), c))
-                        .collect();
+                if let Some(stops) = extract_gradient_stops(items, &current) {
                     return Some(LinearGradientSpec { angle_deg, stops });
                 }
             }
         }
         None
     }
+
+    pub fn background_radial_gradient(&self) -> Option<RadialGradientSpec> {
+        use style::values::generics::image::{GenericEndingShape, GenericGradient, GenericImage};
+        let current = self.computed.clone_color();
+        for img in &self.computed.get_background().background_image.0 {
+            if let GenericImage::Gradient(grad) = img
+                && let GenericGradient::Radial {
+                    shape,
+                    position,
+                    items,
+                    ..
+                } = &**grad
+                && let Some(stops) = extract_gradient_stops(items, &current)
+            {
+                let is_circle = matches!(shape, GenericEndingShape::Circle(_));
+                return Some(RadialGradientSpec {
+                    center_x: lp_to_position_offset(&position.horizontal),
+                    center_y: lp_to_position_offset(&position.vertical),
+                    is_circle,
+                    stops,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn object_fit(&self) -> ObjectFitMode {
+        use style::values::specified::position::ObjectFit;
+        match self.computed.get_position().object_fit {
+            ObjectFit::Fill => ObjectFitMode::Fill,
+            ObjectFit::Contain => ObjectFitMode::Contain,
+            ObjectFit::Cover => ObjectFitMode::Cover,
+            ObjectFit::None => ObjectFitMode::None,
+            ObjectFit::ScaleDown => ObjectFitMode::ScaleDown,
+        }
+    }
+
+    pub fn object_position(&self) -> (PositionOffset, PositionOffset) {
+        let pos = &self.computed.get_position().object_position;
+        (
+            lp_to_position_offset(&pos.horizontal),
+            lp_to_position_offset(&pos.vertical),
+        )
+    }
+
+    pub fn background_size(&self) -> BackgroundSizeMode {
+        use style::values::generics::background::GenericBackgroundSize;
+        use style::values::generics::length::GenericLengthPercentageOrAuto;
+        let Some(first) = self.computed.get_background().background_size.0.first() else {
+            return BackgroundSizeMode::Auto;
+        };
+        match first {
+            GenericBackgroundSize::Cover => BackgroundSizeMode::Cover,
+            GenericBackgroundSize::Contain => BackgroundSizeMode::Contain,
+            GenericBackgroundSize::ExplicitSize { width, height } => {
+                let w = match width {
+                    GenericLengthPercentageOrAuto::Auto => None,
+                    GenericLengthPercentageOrAuto::LengthPercentage(lp) => {
+                        Some(lp_to_position_offset(&lp.0))
+                    }
+                };
+                let h = match height {
+                    GenericLengthPercentageOrAuto::Auto => None,
+                    GenericLengthPercentageOrAuto::LengthPercentage(lp) => {
+                        Some(lp_to_position_offset(&lp.0))
+                    }
+                };
+                if w.is_none() && h.is_none() {
+                    BackgroundSizeMode::Auto
+                } else {
+                    BackgroundSizeMode::Explicit {
+                        width: w,
+                        height: h,
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn background_position(&self) -> (PositionOffset, PositionOffset) {
+        let bg = self.computed.get_background();
+        let x = bg
+            .background_position_x
+            .0
+            .first()
+            .map(lp_to_position_offset)
+            .unwrap_or(PositionOffset::ZERO);
+        let y = bg
+            .background_position_y
+            .0
+            .first()
+            .map(lp_to_position_offset)
+            .unwrap_or(PositionOffset::ZERO);
+        (x, y)
+    }
+
+    pub fn background_repeat(&self) -> BackgroundRepeatMode {
+        use style::values::specified::background::BackgroundRepeatKeyword;
+        let Some(first) = self.computed.get_background().background_repeat.0.first() else {
+            return BackgroundRepeatMode {
+                repeat_x: true,
+                repeat_y: true,
+            };
+        };
+        BackgroundRepeatMode {
+            repeat_x: first.0 != BackgroundRepeatKeyword::NoRepeat,
+            repeat_y: first.1 != BackgroundRepeatKeyword::NoRepeat,
+        }
+    }
+
+    pub fn border_styles(&self) -> [BorderStyleKind; 4] {
+        use style::values::specified::border::BorderStyle;
+        let map = |bs: BorderStyle| match bs {
+            BorderStyle::None | BorderStyle::Hidden => BorderStyleKind::None,
+            BorderStyle::Solid => BorderStyleKind::Solid,
+            BorderStyle::Dashed => BorderStyleKind::Dashed,
+            BorderStyle::Dotted => BorderStyleKind::Dotted,
+            BorderStyle::Double => BorderStyleKind::Double,
+            BorderStyle::Groove => BorderStyleKind::Groove,
+            BorderStyle::Ridge => BorderStyleKind::Ridge,
+            BorderStyle::Inset => BorderStyleKind::Inset,
+            BorderStyle::Outset => BorderStyleKind::Outset,
+        };
+        let b = self.computed.get_border();
+        [
+            map(b.border_top_style),
+            map(b.border_right_style),
+            map(b.border_bottom_style),
+            map(b.border_left_style),
+        ]
+    }
+
+    pub fn appearance_none(&self) -> bool {
+        use style::values::specified::box_::Appearance;
+        self.computed.get_box().appearance == Appearance::None
+    }
+
+    pub fn letter_spacing_px(&self) -> f32 {
+        let ls = &self.computed.get_inherited_text().letter_spacing.0;
+        let v = ls.percentage_relative_to(Length::new(self.font_size_px())).px();
+        if v.is_finite() { v } else { 0.0 }
+    }
+
+    pub fn word_spacing_px(&self) -> f32 {
+        let ws = &self.computed.get_inherited_text().word_spacing;
+        let v = ws.percentage_relative_to(Length::new(self.font_size_px())).px();
+        if v.is_finite() { v } else { 0.0 }
+    }
+}
+
+fn lp_to_position_offset(lp: &style::values::computed::LengthPercentage) -> PositionOffset {
+    let at_0 = lp.percentage_relative_to(Length::new(0.0)).px();
+    let at_100 = lp.percentage_relative_to(Length::new(100.0)).px();
+    let px = if at_0.is_finite() { at_0 } else { 0.0 };
+    let frac = if at_100.is_finite() && at_0.is_finite() {
+        (at_100 - at_0) / 100.0
+    } else {
+        0.0
+    };
+    PositionOffset { frac, px }
+}
+
+fn extract_gradient_stops(
+    items: &[style::values::generics::image::GenericGradientItem<
+        style::values::computed::Color,
+        style::values::computed::LengthPercentage,
+    >],
+    current: &style::color::AbsoluteColor,
+) -> Option<Vec<(f32, RgbaColor)>> {
+    use style::values::generics::image::GenericGradientItem;
+    let mut raw_stops: Vec<(Option<f32>, RgbaColor)> = Vec::new();
+    for item in items.iter() {
+        match item {
+            GenericGradientItem::SimpleColorStop(c) => {
+                raw_stops.push((
+                    None,
+                    RgbaColor::from_stylo_srgb(&c.resolve_to_absolute(current)),
+                ));
+            }
+            GenericGradientItem::ComplexColorStop { color, position } => {
+                let pos = position.percentage_relative_to(Length::new(1.0)).px();
+                raw_stops.push((
+                    Some(pos.clamp(0.0, 1.0)),
+                    RgbaColor::from_stylo_srgb(&color.resolve_to_absolute(current)),
+                ));
+            }
+            GenericGradientItem::InterpolationHint(_) => {}
+        }
+    }
+    if raw_stops.len() < 2 {
+        return None;
+    }
+    let last = raw_stops.len() - 1;
+    if raw_stops[0].0.is_none() {
+        raw_stops[0].0 = Some(0.0);
+    }
+    if raw_stops[last].0.is_none() {
+        raw_stops[last].0 = Some(1.0);
+    }
+    let mut i = 0;
+    while i < raw_stops.len() {
+        if raw_stops[i].0.is_none() {
+            let start_idx = i - 1;
+            let mut end_idx = i + 1;
+            while end_idx < raw_stops.len() && raw_stops[end_idx].0.is_none() {
+                end_idx += 1;
+            }
+            let p0 = raw_stops[start_idx].0.unwrap_or(0.0);
+            let p1 = raw_stops[end_idx].0.unwrap_or(1.0);
+            let span = (end_idx - start_idx) as f32;
+            for (offset, stop) in raw_stops[start_idx + 1..end_idx].iter_mut().enumerate() {
+                let k = start_idx + 1 + offset;
+                let t = (k - start_idx) as f32 / span;
+                stop.0 = Some(p0 + (p1 - p0) * t);
+            }
+            i = end_idx;
+        } else {
+            i += 1;
+        }
+    }
+    Some(
+        raw_stops
+            .into_iter()
+            .map(|(p, c)| (p.unwrap_or(0.0).clamp(0.0, 1.0), c))
+            .collect(),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -815,6 +1063,55 @@ pub struct StyledDocument {
     pub root_bg: RgbaColor,
     pub root_fg: RgbaColor,
     pub font_faces: Vec<FontFaceSpec>,
+}
+
+fn score_font_source(
+    url: &str,
+    format_hint: Option<&style::font_face::FontFaceSourceFormat>,
+) -> u8 {
+    use style::font_face::{FontFaceSourceFormat, FontFaceSourceFormatKeyword};
+    if let Some(hint) = format_hint {
+        match hint {
+            FontFaceSourceFormat::Keyword(FontFaceSourceFormatKeyword::Woff2) => return 4,
+            FontFaceSourceFormat::Keyword(
+                FontFaceSourceFormatKeyword::Truetype
+                | FontFaceSourceFormatKeyword::Opentype
+                | FontFaceSourceFormatKeyword::Collection,
+            ) => return 3,
+            FontFaceSourceFormat::Keyword(FontFaceSourceFormatKeyword::Woff) => return 2,
+            FontFaceSourceFormat::Keyword(
+                FontFaceSourceFormatKeyword::EmbeddedOpentype | FontFaceSourceFormatKeyword::Svg,
+            ) => return 0,
+            FontFaceSourceFormat::String(s) => {
+                let lower = s.to_ascii_lowercase();
+                if lower.contains("woff2") {
+                    return 4;
+                }
+                if lower.contains("truetype") || lower.contains("opentype") {
+                    return 3;
+                }
+                if lower.contains("woff") {
+                    return 2;
+                }
+                if lower.contains("embedded-opentype") || lower.contains("svg") {
+                    return 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    if path.ends_with(".woff2") {
+        4
+    } else if path.ends_with(".ttf") || path.ends_with(".otf") || path.ends_with(".ttc") {
+        3
+    } else if path.ends_with(".woff") {
+        2
+    } else if path.ends_with(".eot") || path.ends_with(".svg") {
+        0
+    } else {
+        1
+    }
 }
 
 fn collect_font_faces_from_rules(
@@ -832,10 +1129,38 @@ fn collect_font_faces_from_rules(
                 let Some(ref fam) = rule_data.descriptors.font_family else {
                     continue;
                 };
-                let family = fam.to_css_string().trim_matches(|c| c == '"' || c == '\'').to_string();
+                let family = fam
+                    .to_css_string()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_string();
                 if family.is_empty() {
                     continue;
                 }
+                let weight = rule_data
+                    .descriptors
+                    .font_weight
+                    .as_ref()
+                    .and_then(|r| r.compute())
+                    .and_then(|c| {
+                        let min_w = c.0.value();
+                        let max_w = c.1.value();
+                        if (max_w - min_w).abs() < 0.5 {
+                            Some(min_w)
+                        } else {
+                            None
+                        }
+                    });
+                let italic = rule_data.descriptors.font_style.as_ref().map(|s| {
+                    let css = s.to_css_string().to_ascii_lowercase();
+                    css.contains("italic") || css.contains("oblique")
+                });
+                let range_covers_latin = match rule_data.descriptors.unicode_range.as_ref() {
+                    None => true,
+                    Some(ranges) if ranges.is_empty() => true,
+                    Some(ranges) => ranges.iter().any(|r| r.start <= 0x0041 && r.end >= 0x0041),
+                };
+
+                let mut best: Option<(u8, String)> = None;
                 if let Some(ref src_list) = rule_data.descriptors.src {
                     for src in &src_list.0 {
                         if let Source::Url(u) = src {
@@ -844,20 +1169,50 @@ fn collect_font_faces_from_rules(
                                 .trim()
                                 .strip_prefix("url(")
                                 .and_then(|s| s.strip_suffix(')'))
-                                .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+                                .map(|s| {
+                                    s.trim()
+                                        .trim_matches(|c| c == '"' || c == '\'')
+                                        .to_string()
+                                })
                                 .unwrap_or_default();
-                            if !inner.is_empty() {
+                            if inner.is_empty() {
+                                continue;
+                            }
+                            let score = score_font_source(&inner, u.format_hint.as_ref());
+                            if score == 0 {
+                                continue;
+                            }
+                            if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
                                 let resolved = base_url
                                     .join(&inner)
                                     .map(|x| x.to_string())
                                     .unwrap_or(inner);
-                                out.push(FontFaceSpec {
-                                    family: family.clone(),
-                                    url: resolved,
-                                });
+                                best = Some((score, resolved));
                             }
                         }
                     }
+                }
+                if let Some((_, url)) = best {
+                    let lower_url = url.to_ascii_lowercase();
+                    let url_non_latin = [
+                        "cyrillic",
+                        "greek",
+                        "vietnamese",
+                        "hebrew",
+                        "arabic",
+                        "devanagari",
+                        "latin-ext",
+                    ]
+                    .iter()
+                    .any(|kw| lower_url.contains(kw));
+                    let is_latin_preferred = range_covers_latin && !url_non_latin;
+                    out.push(FontFaceSpec {
+                        family,
+                        url,
+                        weight,
+                        italic,
+                        is_latin_preferred,
+                    });
                 }
             }
             CssRule::Media(m) => {
@@ -1007,6 +1362,7 @@ impl StyledDocument {
                 );
                 stylist.append_stylesheet(sheet.clone(), &guard);
             }
+            font_faces.sort_by_key(|ff| !ff.is_latin_preferred);
             let guards = StylesheetGuards::same(&guard);
             stylist.flush(&guards);
         }
@@ -2222,5 +2578,112 @@ mod tests {
         assert_eq!(grad.stops.len(), 2);
         assert_eq!(grad.stops[0].1, RgbaColor::from_rgba(255, 0, 0, 255));
         assert_eq!(grad.stops[1].1, RgbaColor::from_rgba(0, 0, 255, 255));
+    }
+
+    #[test]
+    fn resolves_object_fit_backgrounds_radial_borders_and_font_face_priority() {
+        let html = r#"<!doctype html>
+        <html>
+          <head>
+            <style>
+              @font-face {
+                font-family: "TestFace";
+                font-weight: 700;
+                font-style: italic;
+                unicode-range: U+0400-045F;
+                src: url("/fonts/cyrillic.woff") format("woff"), url("/fonts/cyrillic.woff2") format("woff2");
+              }
+              @font-face {
+                font-family: "TestFace";
+                font-weight: 400;
+                unicode-range: U+0000-00FF;
+                src: url("/fonts/latin.eot") format("embedded-opentype"), url("/fonts/latin.woff2") format("woff2"), url("/fonts/latin.woff") format("woff");
+              }
+              @font-face {
+                font-family: "VarFace";
+                font-weight: 100 900;
+                src: url("/fonts/var.woff2") format("woff2");
+              }
+              #img {
+                object-fit: cover;
+                object-position: 25% 10px;
+              }
+              #card {
+                background-size: contain;
+                background-position: right 20px;
+                background-repeat: no-repeat;
+                background-image: radial-gradient(circle at 30% 70%, #ff0000, #00ff00);
+                border-top: 2px dashed #111;
+                border-right: 2px dotted #222;
+                border-bottom: 3px double #333;
+                border-left: 1px solid #444;
+                letter-spacing: 1.5px;
+                word-spacing: 4px;
+              }
+              #sel {
+                appearance: none;
+              }
+            </style>
+          </head>
+          <body>
+            <img id="img" src="x.png">
+            <div id="card">Hi</div>
+            <select id="sel"><option>en</option></select>
+          </body>
+        </html>"#;
+        let doc = Document::parse_html(html, "https://example.com/");
+        let (inline_css, _) = doc.collect_stylesheets();
+        let css_refs: Vec<&str> = inline_css.iter().map(String::as_str).collect();
+        let styled = StyledDocument::compute(&doc, &css_refs, &StyleConfig::default());
+
+        assert_eq!(styled.font_faces.len(), 3);
+        assert_eq!(styled.font_faces[0].url, "https://example.com/fonts/latin.woff2");
+        assert!(styled.font_faces[0].is_latin_preferred);
+        assert_eq!(styled.font_faces[0].weight, Some(400.0));
+        assert_eq!(styled.font_faces[1].url, "https://example.com/fonts/var.woff2");
+        assert!(styled.font_faces[1].is_latin_preferred);
+        assert_eq!(styled.font_faces[1].weight, None);
+        assert_eq!(styled.font_faces[2].url, "https://example.com/fonts/cyrillic.woff2");
+        assert!(!styled.font_faces[2].is_latin_preferred);
+        assert_eq!(styled.font_faces[2].weight, Some(700.0));
+        assert_eq!(styled.font_faces[2].italic, Some(true));
+
+        let img = styled.get(doc.get_element_by_id("img").unwrap()).unwrap();
+        assert_eq!(img.object_fit(), ObjectFitMode::Cover);
+        let (ox, oy) = img.object_position();
+        assert!((ox.frac - 0.25).abs() < 0.01 && ox.px.abs() < 0.01);
+        assert!(oy.frac.abs() < 0.01 && (oy.px - 10.0).abs() < 0.01);
+
+        let card = styled.get(doc.get_element_by_id("card").unwrap()).unwrap();
+        assert_eq!(card.background_size(), BackgroundSizeMode::Contain);
+        let (bx, by) = card.background_position();
+        assert!((bx.frac - 1.0).abs() < 0.01);
+        assert!((by.px - 20.0).abs() < 0.01);
+        assert_eq!(
+            card.background_repeat(),
+            BackgroundRepeatMode {
+                repeat_x: false,
+                repeat_y: false
+            }
+        );
+        let rg = card.background_radial_gradient().expect("radial gradient");
+        assert!(rg.is_circle);
+        assert!((rg.center_x.frac - 0.30).abs() < 0.01);
+        assert!((rg.center_y.frac - 0.70).abs() < 0.01);
+        assert_eq!(rg.stops.len(), 2);
+        assert_eq!(
+            card.border_styles(),
+            [
+                BorderStyleKind::Dashed,
+                BorderStyleKind::Dotted,
+                BorderStyleKind::Double,
+                BorderStyleKind::Solid,
+            ]
+        );
+        assert!((card.letter_spacing_px() - 1.5).abs() < 0.01);
+        assert!((card.word_spacing_px() - 4.0).abs() < 0.01);
+
+        let sel = styled.get(doc.get_element_by_id("sel").unwrap()).unwrap();
+        assert!(sel.appearance_none());
     }
 }

@@ -1,0 +1,11 @@
+[package]
+name = "borgor-fonts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "WebFont (WOFF2/WOFF1/SFNT) decoder and @font-face registry for BorgorEngine"
+
+[dependencies]
+fontique = { version = "0.11.1", features = ["fontconfig-dlopen"] }
+wuff = "0.2.10"

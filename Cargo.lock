@@ -473,6 +473,7 @@ name = "borgor-engine"
 version = "0.3.0-dev"
 dependencies = [
  "borgor-dom",
+ "borgor-fonts",
  "borgor-js",
  "borgor-layout",
  "borgor-media",
@@ -481,6 +482,14 @@ dependencies = [
  "borgor-style",
  "serde_json",
  "url",
+]
+
+[[package]]
+name = "borgor-fonts"
+version = "0.3.0-dev"
+dependencies = [
+ "fontique 0.11.1",
+ "wuff",
 ]
 
 [[package]]
@@ -505,6 +514,7 @@ version = "0.3.0-dev"
 dependencies = [
  "app_units",
  "borgor-dom",
+ "borgor-fonts",
  "borgor-style",
  "fontique 0.11.1",
  "parley",
@@ -7449,6 +7459,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 dependencies = [
  "either",
+]
+
+[[package]]
+name = "wuff"
+version = "0.2.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6a992b57b3d1ee972b2e3fd9225e44793104d49818836dd812d5459187712dd"
+dependencies = [
+ "brotli-decompressor",
+ "bytes",
+ "flate2",
 ]
 
 [[package]]

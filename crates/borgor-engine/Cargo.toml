@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 borgor-dom = { path = "../borgor-dom" }
+borgor-fonts = { path = "../borgor-fonts" }
 borgor-js = { path = "../borgor-js" }
 borgor-layout = { path = "../borgor-layout" }
 borgor-media = { path = "../borgor-media" }
