@@ -308,19 +308,6 @@ pub fn render_to_rgba(
             if let Some(url) = &bx.background_image_url
                 && let Some(img) = images.get(url)
             {
-                let bg_mask = build_clip_chain_mask(
-                    &bx.clip_chain,
-                    bx.clip_rect,
-                    Some(ClipRegion {
-                        rect: bx.rect,
-                        radii: bx.border_radii,
-                    }),
-                    bx.rect,
-                    eff_scroll_x,
-                    eff_scroll_y,
-                    w,
-                    h,
-                );
                 let bg_r = object_fit::compute_background_rect(
                     LayoutRect::new(sx, sy, sw, sh),
                     img.width as f32,
@@ -328,6 +315,35 @@ pub fn render_to_rgba(
                     bx.background_size,
                     bx.background_position.0,
                     bx.background_position.1,
+                );
+                let bg_extent = if bx.background_repeat.repeat_x || bx.background_repeat.repeat_y {
+                    // Tiled backgrounds may overdraw past right/bottom edge of bx.rect
+                    LayoutRect::new(
+                        (bg_r.x + eff_scroll_x).min(bx.rect.x) - 2.0,
+                        (bg_r.y + eff_scroll_y).min(bx.rect.y) - 2.0,
+                        bg_r.width.max(bx.rect.width) + 4.0,
+                        bg_r.height.max(bx.rect.height) + 4.0,
+                    )
+                } else {
+                    LayoutRect::new(
+                        bg_r.x + eff_scroll_x,
+                        bg_r.y + eff_scroll_y,
+                        bg_r.width,
+                        bg_r.height,
+                    )
+                };
+                let bg_mask = build_clip_chain_mask(
+                    &bx.clip_chain,
+                    bx.clip_rect,
+                    Some(ClipRegion {
+                        rect: bx.rect,
+                        radii: bx.border_radii,
+                    }),
+                    bg_extent,
+                    eff_scroll_x,
+                    eff_scroll_y,
+                    w,
+                    h,
                 );
                 blit_background_image_cpu(
                     &mut pixmap,
@@ -2477,6 +2493,71 @@ mod tests {
         assert!(
             center[0] > 230 && center[1] > 230 && center[2] > 230,
             "background-position: center bottom must display bottom white clouds, got {center:?}"
+        );
+    }
+
+    #[test]
+    fn cpu_clips_css_sprite_background_to_element_box() {
+        let html = r#"<html><head><style>
+            body { margin: 0; background: #ffffff; }
+            #icon {
+                position: absolute;
+                left: 40px;
+                top: 40px;
+                width: 20px;
+                height: 20px;
+                background-image: url("https://example.com/sprite.png");
+                background-position: -30px -30px;
+                background-repeat: no-repeat;
+            }
+        </style></head><body><div id="icon"></div></body></html>"#;
+        let doc = Document::parse_html(html, "https://example.com");
+        let (css, _) = doc.collect_stylesheets();
+        let css_refs: Vec<&str> = css.iter().map(String::as_str).collect();
+        let styled = StyledDocument::compute(&doc, &css_refs, &StyleConfig::default());
+        // 80x80 solid red sprite sheet
+        let mut sprite = Vec::with_capacity(80 * 80 * 4);
+        for _ in 0..(80 * 80) {
+            sprite.extend_from_slice(&[220, 20, 20, 255]);
+        }
+        let mut images = HashMap::new();
+        images.insert(
+            "https://example.com/sprite.png".to_string(),
+            DecodedImage {
+                width: 80,
+                height: 80,
+                rgba: sprite,
+            },
+        );
+        let layout = LayoutDocument::build(&doc, &styled, &HashMap::new(), 120.0, 120.0);
+        let rgba = render_to_rgba(
+            &layout,
+            &images,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            0.0,
+            0.0,
+            120,
+            120,
+            &[],
+            None,
+            &[],
+        );
+        // Inside the 20x20 icon at (50, 50): should be red
+        let inside = &rgba[(50 * 120 + 50) * 4..(50 * 120 + 50) * 4 + 4];
+        assert!(inside[0] > 200 && inside[1] < 40, "inside icon must be sprite red, got {inside:?}");
+        // Outside to the top-left (20, 20) where negative background-position (-30, -30) places the sprite origin: MUST remain white!
+        let outside_tl = &rgba[(20 * 120 + 20) * 4..(20 * 120 + 20) * 4 + 4];
+        assert!(
+            outside_tl[0] > 240 && outside_tl[1] > 240 && outside_tl[2] > 240,
+            "sprite must not bleed top-left outside element box, got {outside_tl:?}"
+        );
+        // Outside to the bottom-right (75, 75): MUST remain white!
+        let outside_br = &rgba[(75 * 120 + 75) * 4..(75 * 120 + 75) * 4 + 4];
+        assert!(
+            outside_br[0] > 240 && outside_br[1] > 240 && outside_br[2] > 240,
+            "sprite must not bleed bottom-right outside element box, got {outside_br:?}"
         );
     }
 }

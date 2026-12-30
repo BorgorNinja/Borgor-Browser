@@ -153,7 +153,7 @@
             Promise.resolve().then(function() {
                 cb();
             }).catch(function(e) {
-                if (g.console) g.console.error("Microtask error:", e && (e.stack || e));
+                if (g.console) g.console.error("Microtask error:", e && e.stack ? String(e) + "\n" + e.stack : e);
             });
         }
     };
@@ -2264,9 +2264,9 @@
         }
     });
     function nativeChildNodesOf(node) {
-        if (!node || typeof node.__nodeId !== "number") return [];
+        if (!node || typeof node.__nodeId !== "number") return makeDomList([]);
         var raw = __borgor_children(node.__nodeId);
-        return raw ? raw.split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); }) : [];
+        return makeDomList(raw ? raw.split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); }) : []);
     }
     Object.defineProperty(Node.prototype, "childNodes", {
         configurable: true,
@@ -2416,12 +2416,61 @@
         if (cur && cur.nodeType === 1 && cur.tagName === "HTML") return g.document;
         return cur || g.document;
     };
+    Node.prototype.isSameNode = function(other) {
+        return this === other;
+    };
+    Node.prototype.isEqualNode = function(other) {
+        if (!other || typeof other !== "object") return false;
+        if (this === other) return true;
+        if (this.nodeType !== other.nodeType) return false;
+        if (this.nodeName !== other.nodeName) return false;
+        if (this.nodeType === 3 || this.nodeType === 8) {
+            return (this.nodeValue || "") === (other.nodeValue || "");
+        }
+        if (this.nodeType === 1) {
+            var a1 = this.attributes || [];
+            var a2 = other.attributes || [];
+            if (a1.length !== a2.length) return false;
+            for (var i = 0; i < a1.length; i++) {
+                var n = a1[i].name;
+                if (other.getAttribute(n) !== a1[i].value) return false;
+            }
+        }
+        var c1 = this.childNodes || [];
+        var c2 = other.childNodes || [];
+        if (c1.length !== c2.length) return false;
+        for (var j = 0; j < c1.length; j++) {
+            if (!c1[j] || !c1[j].isEqualNode || !c1[j].isEqualNode(c2[j])) return false;
+        }
+        return true;
+    };
+    Node.prototype.matches = function() { return false; };
+
+    // Attach DOM NodeList / HTMLCollection / NamedNodeMap .item() & .namedItem() helpers
+    function makeDomList(arr) {
+        arr.item = function(idx) {
+            var i = idx | 0;
+            return i >= 0 && i < arr.length ? arr[i] : null;
+        };
+        arr.namedItem = function(name) {
+            var target = String(name);
+            for (var i = 0; i < arr.length; i++) {
+                var el = arr[i];
+                if (!el) continue;
+                if (el.id === target || (el.getAttribute && (el.getAttribute("id") === target || el.getAttribute("name") === target)) || el.name === target) {
+                    return el;
+                }
+            }
+            return null;
+        };
+        return arr;
+    }
 
     // Element + DocumentFragment shared query/children methods
     function nativeChildrenOf(node) {
-        if (!node || typeof node.__nodeId !== "number") return [];
+        if (!node || typeof node.__nodeId !== "number") return makeDomList([]);
         var raw = __borgor_children(node.__nodeId);
-        if (!raw) return [];
+        if (!raw) return makeDomList([]);
         var ids = raw.split(",");
         var out = [];
         for (var i = 0; i < ids.length; i++) {
@@ -2429,7 +2478,7 @@
             var w = wrapNode(Number(ids[i]));
             if (w && w.nodeType === 1) out.push(w);
         }
-        return out;
+        return makeDomList(out);
     }
     function installContainerMethods(proto) {
         Object.defineProperty(proto, "children", {
@@ -2456,8 +2505,8 @@
             return wrapNode(Number(comma >= 0 ? raw.slice(0, comma) : raw));
         };
         proto.querySelectorAll = function(sel) {
-            if (!this || typeof this.__nodeId !== "number") return [];
-            return __borgor_query_within(this.__nodeId, String(sel)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); });
+            if (!this || typeof this.__nodeId !== "number") return makeDomList([]);
+            return makeDomList(__borgor_query_within(this.__nodeId, String(sel)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); }));
         };
         proto.getElementById = function(id) {
             if (!this || typeof this.__nodeId !== "number") return null;
@@ -2663,6 +2712,37 @@
         __borgor_remove_attr(this.__nodeId, key);
     };
     Element.prototype.hasAttribute = function(k) { return __borgor_get_attr(this.__nodeId, String(k)) !== null; };
+    Element.prototype.getAttributeNode = function(k) {
+        var key = String(k);
+        var val = __borgor_get_attr(this.__nodeId, key);
+        if (val === null) return null;
+        return {
+            nodeType: 2,
+            nodeName: key,
+            name: key,
+            localName: key,
+            value: val,
+            nodeValue: val,
+            textContent: val,
+            ownerElement: this,
+            specified: true
+        };
+    };
+    Element.prototype.getAttributeNodeNS = function(_ns, k) { return this.getAttributeNode(k); };
+    Element.prototype.setAttributeNode = function(attr) {
+        if (!attr || attr.name == null) return null;
+        var prev = this.getAttributeNode(attr.name);
+        this.setAttribute(attr.name, attr.value == null ? "" : String(attr.value));
+        attr.ownerElement = this;
+        return prev;
+    };
+    Element.prototype.setAttributeNodeNS = function(attr) { return this.setAttributeNode(attr); };
+    Element.prototype.removeAttributeNode = function(attr) {
+        if (!attr || attr.name == null) return attr || null;
+        this.removeAttribute(attr.name);
+        try { attr.ownerElement = null; } catch (_e) {}
+        return attr;
+    };
     Element.prototype.hasAttributes = function() { return this.attributes.length > 0; };
     Element.prototype.getAttributeNS = function(_ns, k) { return this.getAttribute(k); };
     Element.prototype.setAttributeNS = function(_ns, k, v) { this.setAttribute(k, v); };
@@ -3871,7 +3951,323 @@
     g.getComputedStyle = function(el) {
         return el && el.style ? el.style : { getPropertyValue: function() { return ""; } };
     };
-    g.CSS = g.CSS || { supports: function() { return false; }, escape: function(s) { return String(s).replace(/([^\w-])/g, "\\$1"); } };
+    (function installCssAndWorkerApis() {
+        var _knownCssProps = {
+            "display": true, "position": true, "top": true, "right": true, "bottom": true, "left": true,
+            "inset": true, "inset-block": true, "inset-inline": true, "z-index": true, "float": true, "clear": true,
+            "box-sizing": true, "width": true, "height": true, "min-width": true, "min-height": true,
+            "max-width": true, "max-height": true, "aspect-ratio": true, "margin": true, "margin-top": true,
+            "margin-right": true, "margin-bottom": true, "margin-left": true, "margin-inline": true, "margin-block": true,
+            "padding": true, "padding-top": true, "padding-right": true, "padding-bottom": true, "padding-left": true,
+            "padding-inline": true, "padding-block": true, "overflow": true, "overflow-x": true, "overflow-y": true,
+            "flex": true, "flex-direction": true, "flex-wrap": true, "flex-flow": true, "flex-grow": true,
+            "flex-shrink": true, "flex-basis": true, "order": true, "grid": true, "grid-template": true,
+            "grid-template-columns": true, "grid-template-rows": true, "grid-template-areas": true,
+            "grid-auto-columns": true, "grid-auto-rows": true, "grid-auto-flow": true, "grid-column": true,
+            "grid-row": true, "grid-area": true, "gap": true, "row-gap": true, "column-gap": true, "grid-gap": true,
+            "align-items": true, "align-content": true, "align-self": true, "justify-content": true,
+            "justify-items": true, "justify-self": true, "place-items": true, "place-content": true, "place-self": true,
+            "color": true, "background": true, "background-color": true, "background-image": true,
+            "background-size": true, "background-position": true, "background-repeat": true, "background-clip": true,
+            "background-origin": true, "background-attachment": true, "opacity": true, "visibility": true,
+            "border": true, "border-top": true, "border-right": true, "border-bottom": true, "border-left": true,
+            "border-width": true, "border-style": true, "border-color": true, "border-radius": true,
+            "border-collapse": true, "border-spacing": true, "outline": true, "outline-offset": true,
+            "box-shadow": true, "text-shadow": true, "transform": true, "transform-origin": true,
+            "transition": true, "animation": true, "filter": true, "backdrop-filter": true, "-webkit-backdrop-filter": true,
+            "clip-path": true, "mask": true, "mask-image": true, "-webkit-mask-image": true, "object-fit": true,
+            "object-position": true, "font": true, "font-family": true, "font-size": true, "font-weight": true,
+            "font-style": true, "font-variant": true, "line-height": true, "letter-spacing": true, "word-spacing": true,
+            "text-align": true, "text-decoration": true, "text-transform": true, "text-overflow": true,
+            "white-space": true, "word-break": true, "overflow-wrap": true, "word-wrap": true, "vertical-align": true,
+            "list-style": true, "list-style-type": true, "cursor": true, "pointer-events": true, "user-select": true,
+            "-webkit-user-select": true, "appearance": true, "-webkit-appearance": true, "contain": true,
+            "isolation": true, "mix-blend-mode": true, "scroll-behavior": true, "overscroll-behavior": true,
+            "color-scheme": true, "accent-color": true, "content": true, "fill": true, "stroke": true,
+            "touch-action": true, "will-change": true, "-webkit-line-clamp": true, "-webkit-box-orient": true,
+            "container-type": true, "container-name": true, "scroll-snap-type": true, "scroll-snap-align": true
+        };
+        var _validDisplays = {
+            "block": true, "inline": true, "inline-block": true, "flex": true, "inline-flex": true,
+            "grid": true, "inline-grid": true, "table": true, "inline-table": true, "table-row": true,
+            "table-cell": true, "table-row-group": true, "table-header-group": true, "table-footer-group": true,
+            "contents": true, "flow-root": true, "none": true, "list-item": true, "-webkit-box": true, "-webkit-flex": true
+        };
+        var _validPositions = {
+            "static": true, "relative": true, "absolute": true, "fixed": true, "sticky": true, "-webkit-sticky": true
+        };
+        function supportsDecl(prop, val) {
+            if (typeof prop !== "string" || typeof val !== "string") return false;
+            var p = prop.trim().toLowerCase();
+            var v = val.trim();
+            if (!p || !v || /!important\s*$/i.test(v)) return false;
+            if (p.indexOf("--") === 0) return true;
+            if (!_knownCssProps[p]) return false;
+            var lv = v.toLowerCase();
+            if (lv === "initial" || lv === "inherit" || lv === "unset" || lv === "revert" || lv.indexOf("var(") !== -1) return true;
+            if (p === "display") return !!_validDisplays[lv];
+            if (p === "position") return !!_validPositions[lv];
+            if (p === "object-fit") return /^(fill|contain|cover|none|scale-down)$/.test(lv);
+            if (p === "overflow" || p === "overflow-x" || p === "overflow-y") return /^(visible|hidden|clip|scroll|auto|overlay)(\s+(visible|hidden|clip|scroll|auto|overlay))?$/.test(lv);
+            return true;
+        }
+        function evalSupportsCond(raw) {
+            var s = String(raw || "").trim();
+            while (s.length >= 2 && s[0] === "(" && s[s.length - 1] === ")") {
+                var depth = 0, wrapsAll = true;
+                for (var i = 0; i < s.length - 1; i++) {
+                    if (s[i] === "(") depth++;
+                    else if (s[i] === ")") depth--;
+                    if (depth === 0) { wrapsAll = false; break; }
+                }
+                if (!wrapsAll) break;
+                s = s.slice(1, -1).trim();
+            }
+            if (!s) return false;
+            if (/^not\s*\(/i.test(s)) return !evalSupportsCond(s.slice(3).trim());
+            // Split top-level ` or ` / ` and ` combinators
+            function splitTopLevel(expr, kw) {
+                var parts = [], depth = 0, start = 0, lower = expr.toLowerCase();
+                for (var i = 0; i < expr.length; i++) {
+                    var ch = expr[i];
+                    if (ch === "(") depth++;
+                    else if (ch === ")") depth = Math.max(0, depth - 1);
+                    else if (depth === 0 && lower.slice(i, i + kw.length) === kw) {
+                        parts.push(expr.slice(start, i));
+                        start = i + kw.length;
+                        i += kw.length - 1;
+                    }
+                }
+                if (parts.length) { parts.push(expr.slice(start)); return parts; }
+                return null;
+            }
+            var orParts = splitTopLevel(s, " or ");
+            if (orParts) return orParts.some(evalSupportsCond);
+            var andParts = splitTopLevel(s, " and ");
+            if (andParts) return andParts.every(evalSupportsCond);
+            if (/^selector\s*\(/i.test(s)) {
+                var innerSel = s.replace(/^selector\s*\(/i, "").replace(/\)\s*$/, "").trim();
+                return innerSel.length > 0 && innerSel.indexOf(":unknown") === -1;
+            }
+            var colon = s.indexOf(":");
+            if (colon <= 0) return false;
+            return supportsDecl(s.slice(0, colon), s.slice(colon + 1));
+        }
+        g.CSS = g.CSS || {};
+        g.CSS.supports = function(a, b) {
+            if (arguments.length >= 2) return supportsDecl(String(a), String(b));
+            if (arguments.length === 1) return evalSupportsCond(String(a));
+            return false;
+        };
+        g.CSS.escape = g.CSS.escape || function(s) { return String(s).replace(/([^\w-])/g, "\\$1"); };
+
+        if (typeof g.Worker !== "function") {
+            g.Worker = function Worker(_scriptURL, _options) {
+                this.onmessage = null;
+                this.onmessageerror = null;
+                this.onerror = null;
+                this._terminated = false;
+            };
+            g.Worker.prototype = Object.create(EventTarget.prototype);
+            g.Worker.prototype.constructor = g.Worker;
+            g.Worker.prototype.postMessage = function() {};
+            g.Worker.prototype.terminate = function() { this._terminated = true; };
+        }
+        if (typeof g.SharedWorker !== "function") {
+            g.SharedWorker = function SharedWorker(_scriptURL, _options) {
+                var port = Object.create(EventTarget.prototype);
+                port.onmessage = null;
+                port.onmessageerror = null;
+                port.start = function() {};
+                port.close = function() {};
+                port.postMessage = function() {};
+                this.port = port;
+                this.onerror = null;
+            };
+            g.SharedWorker.prototype = Object.create(EventTarget.prototype);
+            g.SharedWorker.prototype.constructor = g.SharedWorker;
+        }
+        if (typeof g.WebAssembly === "object" && g.WebAssembly) {
+            if (typeof g.WebAssembly.compileStreaming !== "function") {
+                g.WebAssembly.compileStreaming = function(source) {
+                    return Promise.resolve(source)
+                        .then(function(res) { return res && typeof res.arrayBuffer === "function" ? res.arrayBuffer() : res; })
+                        .then(function(buf) { return g.WebAssembly.compile(buf); });
+                };
+            }
+            if (typeof g.WebAssembly.instantiateStreaming !== "function") {
+                g.WebAssembly.instantiateStreaming = function(source, importObject) {
+                    return Promise.resolve(source)
+                        .then(function(res) { return res && typeof res.arrayBuffer === "function" ? res.arrayBuffer() : res; })
+                        .then(function(buf) { return g.WebAssembly.instantiate(buf, importObject); });
+                };
+            }
+        }
+
+        if (typeof g.postMessage !== "function") {
+            g.postMessage = function(message, _targetOrigin, transfer) {
+                var origin = (g.location && g.location.origin) ? g.location.origin : "";
+                var ports = Array.isArray(transfer) ? transfer : [];
+                g.queueMicrotask(function() {
+                    var ev = new g.MessageEvent("message", {
+                        data: message,
+                        origin: origin,
+                        source: g,
+                        ports: ports
+                    });
+                    if (typeof g.dispatchEvent === "function") g.dispatchEvent(ev);
+                    if (typeof g.onmessage === "function") g.onmessage(ev);
+                });
+            };
+        }
+
+        if (typeof g.DOMRectReadOnly !== "function") {
+            g.DOMRectReadOnly = function DOMRectReadOnly(x, y, width, height) {
+                this.x = Number(x) || 0;
+                this.y = Number(y) || 0;
+                this.width = Number(width) || 0;
+                this.height = Number(height) || 0;
+            };
+            Object.defineProperties(g.DOMRectReadOnly.prototype, {
+                top: { configurable: true, get: function() { return this.height < 0 ? this.y + this.height : this.y; } },
+                right: { configurable: true, get: function() { return this.width < 0 ? this.x : this.x + this.width; } },
+                bottom: { configurable: true, get: function() { return this.height < 0 ? this.y : this.y + this.height; } },
+                left: { configurable: true, get: function() { return this.width < 0 ? this.x + this.width : this.x; } }
+            });
+            g.DOMRectReadOnly.prototype.toJSON = function() {
+                return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, right: this.right, bottom: this.bottom, left: this.left };
+            };
+            g.DOMRectReadOnly.fromRect = function(r) {
+                r = r || {};
+                return new g.DOMRectReadOnly(r.x, r.y, r.width, r.height);
+            };
+        }
+        if (typeof g.DOMRect !== "function") {
+            g.DOMRect = function DOMRect(x, y, width, height) {
+                g.DOMRectReadOnly.call(this, x, y, width, height);
+            };
+            g.DOMRect.prototype = Object.create(g.DOMRectReadOnly.prototype);
+            g.DOMRect.prototype.constructor = g.DOMRect;
+            g.DOMRect.fromRect = function(r) {
+                r = r || {};
+                return new g.DOMRect(r.x, r.y, r.width, r.height);
+            };
+        }
+        if (typeof g.DOMPointReadOnly !== "function") {
+            g.DOMPointReadOnly = function DOMPointReadOnly(x, y, z, w) {
+                this.x = x === undefined ? 0 : Number(x);
+                this.y = y === undefined ? 0 : Number(y);
+                this.z = z === undefined ? 0 : Number(z);
+                this.w = w === undefined ? 1 : Number(w);
+            };
+            g.DOMPointReadOnly.fromPoint = function(p) {
+                p = p || {};
+                return new g.DOMPointReadOnly(p.x, p.y, p.z, p.w);
+            };
+        }
+        if (typeof g.DOMPoint !== "function") {
+            g.DOMPoint = function DOMPoint(x, y, z, w) {
+                g.DOMPointReadOnly.call(this, x, y, z, w);
+            };
+            g.DOMPoint.prototype = Object.create(g.DOMPointReadOnly.prototype);
+            g.DOMPoint.prototype.constructor = g.DOMPoint;
+            g.DOMPoint.fromPoint = function(p) {
+                p = p || {};
+                return new g.DOMPoint(p.x, p.y, p.z, p.w);
+            };
+        }
+        if (typeof g.DOMMatrixReadOnly !== "function") {
+            g.DOMMatrixReadOnly = function DOMMatrixReadOnly() {
+                this.a = 1; this.b = 0; this.c = 0; this.d = 1; this.e = 0; this.f = 0;
+                this.m11 = 1; this.m12 = 0; this.m13 = 0; this.m14 = 0;
+                this.m21 = 0; this.m22 = 1; this.m23 = 0; this.m24 = 0;
+                this.m31 = 0; this.m32 = 0; this.m33 = 1; this.m34 = 0;
+                this.m41 = 0; this.m42 = 0; this.m43 = 0; this.m44 = 1;
+                this.is2D = true;
+                this.isIdentity = true;
+            };
+            g.DOMMatrixReadOnly.fromMatrix = function() { return new g.DOMMatrixReadOnly(); };
+        }
+        if (typeof g.DOMMatrix !== "function") {
+            g.DOMMatrix = function DOMMatrix() { g.DOMMatrixReadOnly.call(this); };
+            g.DOMMatrix.prototype = Object.create(g.DOMMatrixReadOnly.prototype);
+            g.DOMMatrix.prototype.constructor = g.DOMMatrix;
+            g.DOMMatrix.fromMatrix = function() { return new g.DOMMatrix(); };
+        }
+
+        if (typeof g.FileList !== "function") {
+            g.FileList = function FileList() {};
+            g.FileList.prototype = Object.create(Array.prototype);
+            g.FileList.prototype.constructor = g.FileList;
+            g.FileList.prototype.item = function(i) { return i >= 0 && i < this.length ? this[i] : null; };
+        }
+        if (typeof g.DataTransfer !== "function") {
+            g.DataTransfer = function DataTransfer() {
+                this._data = Object.create(null);
+                this.dropEffect = "none";
+                this.effectAllowed = "uninitialized";
+                this.files = makeDomList([]);
+                this.items = makeDomList([]);
+                this.types = [];
+            };
+            g.DataTransfer.prototype.getData = function(t) { return this._data[String(t)] || ""; };
+            g.DataTransfer.prototype.setData = function(t, v) {
+                var k = String(t);
+                this._data[k] = String(v);
+                if (this.types.indexOf(k) === -1) this.types.push(k);
+            };
+            g.DataTransfer.prototype.clearData = function(t) {
+                if (t === undefined) { this._data = Object.create(null); this.types = []; }
+                else { delete this._data[String(t)]; this.types = this.types.filter(function(x) { return x !== String(t); }); }
+            };
+        }
+        if (typeof g.Attr !== "function") {
+            g.Attr = function Attr() {};
+            g.Attr.prototype = Object.create(Node.prototype);
+            g.Attr.prototype.constructor = g.Attr;
+        }
+
+        if (typeof g.ServiceWorker !== "function") {
+            g.ServiceWorker = function ServiceWorker() { this.scriptURL = ""; this.state = "redundant"; };
+            g.ServiceWorker.prototype = Object.create(EventTarget.prototype);
+            g.ServiceWorker.prototype.constructor = g.ServiceWorker;
+            g.ServiceWorker.prototype.postMessage = function() {};
+        }
+        if (typeof g.ServiceWorkerRegistration !== "function") {
+            g.ServiceWorkerRegistration = function ServiceWorkerRegistration() {
+                this.installing = null;
+                this.waiting = null;
+                this.active = null;
+                this.scope = (g.location && g.location.origin) ? g.location.origin + "/" : "/";
+            };
+            g.ServiceWorkerRegistration.prototype = Object.create(EventTarget.prototype);
+            g.ServiceWorkerRegistration.prototype.constructor = g.ServiceWorkerRegistration;
+            g.ServiceWorkerRegistration.prototype.update = function() { return Promise.resolve(); };
+            g.ServiceWorkerRegistration.prototype.unregister = function() { return Promise.resolve(true); };
+            g.ServiceWorkerRegistration.prototype.showNotification = function() { return Promise.resolve(); };
+            g.ServiceWorkerRegistration.prototype.getNotifications = function() { return Promise.resolve([]); };
+        }
+        if (typeof g.ServiceWorkerContainer !== "function") {
+            g.ServiceWorkerContainer = function ServiceWorkerContainer() {
+                this.controller = null;
+                this.ready = new Promise(function() {});
+                this.oncontrollerchange = null;
+                this.onmessage = null;
+                this.onmessageerror = null;
+            };
+            g.ServiceWorkerContainer.prototype = Object.create(EventTarget.prototype);
+            g.ServiceWorkerContainer.prototype.constructor = g.ServiceWorkerContainer;
+            g.ServiceWorkerContainer.prototype.register = function() {
+                return Promise.resolve(new g.ServiceWorkerRegistration());
+            };
+            g.ServiceWorkerContainer.prototype.getRegistration = function() { return Promise.resolve(undefined); };
+            g.ServiceWorkerContainer.prototype.getRegistrations = function() { return Promise.resolve([]); };
+            g.ServiceWorkerContainer.prototype.startMessages = function() {};
+        }
+        if (g.navigator && !g.navigator.serviceWorker) {
+            g.navigator.serviceWorker = new g.ServiceWorkerContainer();
+        }
+    })();
     g.MessageChannel = g.MessageChannel || function() {
         var p1 = { onmessage: null, postMessage: function(d) { g.queueMicrotask(function() { if (p2.onmessage) p2.onmessage({ data: d }); }); } };
         var p2 = { onmessage: null, postMessage: function(d) { g.queueMicrotask(function() { if (p1.onmessage) p1.onmessage({ data: d }); }); } };
@@ -4129,13 +4525,13 @@
         getElementById: function(id) { return wrapNode(__borgor_query("#" + id)); },
         querySelector: function(sel) { return wrapNode(__borgor_query(String(sel))); },
         querySelectorAll: function(sel) {
-            return __borgor_query_all(String(sel)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); });
+            return makeDomList(__borgor_query_all(String(sel)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); }));
         },
         getElementsByTagName: function(tag) {
-            return __borgor_query_all(String(tag)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); });
+            return makeDomList(__borgor_query_all(String(tag)).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); }));
         },
         getElementsByClassName: function(cls) {
-            return __borgor_query_all("." + String(cls).trim().replace(/\s+/g, ".")).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); });
+            return makeDomList(__borgor_query_all("." + String(cls).trim().replace(/\s+/g, ".")).split(",").filter(Boolean).map(function(n) { return wrapNode(Number(n)); }));
         },
         createElement: function(tag) {
             var created = wrapNode(__borgor_create_element(String(tag)));
@@ -4244,11 +4640,10 @@
                 for (var i = 0; i < nodes.length; i++) {
                     if (nodes[i] && nodes[i].sheet) sheets.push(nodes[i].sheet);
                 }
-                sheets.item = function(idx) { return this[idx] || null; };
-                return sheets;
+                return makeDomList(sheets);
             }
         },
-        children: { configurable: true, get: function() { var h = wrapNode(__borgor_query("html")); return h ? [h] : []; } },
+        children: { configurable: true, get: function() { var h = wrapNode(__borgor_query("html")); return makeDomList(h ? [h] : []); } },
         firstElementChild: { configurable: true, get: function() { return wrapNode(__borgor_query("html")); } },
         lastElementChild: { configurable: true, get: function() { return wrapNode(__borgor_query("html")); } },
         childElementCount: { configurable: true, get: function() { return __borgor_query("html") >= 0 ? 1 : 0; } },

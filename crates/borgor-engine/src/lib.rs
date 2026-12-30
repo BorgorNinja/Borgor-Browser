@@ -954,7 +954,9 @@ fn handle_command(
                 }
             }
             if let Some(target) = nav {
-                load_url_into_tab(ctx, idx, &target, true, emit);
+                let base_u = ctx.tabs[idx].url.clone();
+                let resolved_nav = resolve_relative_nav_url(&base_u, &target);
+                load_url_into_tab(ctx, idx, &resolved_nav, true, emit);
             } else {
                 relayout_tab(ctx, idx);
             }
@@ -1077,16 +1079,17 @@ fn pump_active_tab(ctx: &mut EngineContext, emit: &impl Fn(EngineEvent)) {
                 }
             }
         }
-        if let Some(next_url) = pending_history_url
-            && next_url != tab.url
-        {
-            tab.url = next_url.clone();
-            if tab.history_idx + 1 < tab.history.len() {
-                tab.history.truncate(tab.history_idx + 1);
+        if let Some(next_url) = pending_history_url {
+            let resolved_hist = resolve_relative_nav_url(&tab.url, &next_url);
+            if resolved_hist != tab.url {
+                tab.url = resolved_hist.clone();
+                if tab.history_idx + 1 < tab.history.len() {
+                    tab.history.truncate(tab.history_idx + 1);
+                }
+                tab.history.push(resolved_hist);
+                tab.history_idx = tab.history.len().saturating_sub(1);
+                dirty_dom = true;
             }
-            tab.history.push(next_url);
-            tab.history_idx = tab.history.len().saturating_sub(1);
-            dirty_dom = true;
         }
         if let Some((sx, sy)) = pending_scroll {
             if let Some(layout) = &tab.layout {
@@ -1102,8 +1105,10 @@ fn pump_active_tab(ctx: &mut EngineContext, emit: &impl Fn(EngineEvent)) {
     }
 
     if !ctx.settings.block_popups {
+        let base_u = ctx.tabs[idx].url.clone();
         for pop_url in pending_popups {
-            handle_command(ctx, EngineCommand::NewTab(Some(pop_url)), emit);
+            let resolved_pop = resolve_relative_nav_url(&base_u, &pop_url);
+            handle_command(ctx, EngineCommand::NewTab(Some(resolved_pop)), emit);
         }
     }
 
@@ -1115,9 +1120,13 @@ fn pump_active_tab(ctx: &mut EngineContext, emit: &impl Fn(EngineEvent)) {
     }
 
     if let Some(target) = pending_nav {
-        load_url_into_tab(ctx, idx, &target, true, emit);
-        emit_sync(ctx, emit, &format!("Navigated to {target}"));
-        return;
+        let base_u = ctx.tabs[idx].url.clone();
+        let resolved_nav = resolve_relative_nav_url(&base_u, &target);
+        if resolved_nav != base_u {
+            load_url_into_tab(ctx, idx, &resolved_nav, true, emit);
+            emit_sync(ctx, emit, &format!("Navigated to {resolved_nav}"));
+            return;
+        }
     }
 
     if dirty_dom {
@@ -1400,6 +1409,19 @@ fn load_url_into_tab(
     load_html_document_into_tab(ctx, idx, resolved_url, html, csp_header, push_history, emit);
 }
 
+fn resolve_relative_nav_url(base_url: &str, raw_target: &str) -> String {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return base_url.to_string();
+    }
+    if let Ok(base) = Url::parse(base_url)
+        && let Ok(joined) = base.join(trimmed)
+    {
+        return joined.to_string();
+    }
+    trimmed.to_string()
+}
+
 fn load_html_document_into_tab(
     ctx: &mut EngineContext,
     idx: usize,
@@ -1407,7 +1429,7 @@ fn load_html_document_into_tab(
     html: String,
     csp_header: Option<String>,
     push_history: bool,
-    _emit: &impl Fn(EngineEvent),
+    emit: &impl Fn(EngineEvent),
 ) {
     let doc = Document::parse_html(&html, &resolved_url);
     let csp_scripts = parse_csp_script_src(csp_header.as_deref(), &doc);
@@ -1563,7 +1585,10 @@ fn load_html_document_into_tab(
     }
 
     // Initialize SpiderMonkey session & run scripts
+    let js_load_started = Instant::now();
+    let js_load_budget = Duration::from_secs(10);
     if let Some(ref rt) = ctx.js_runtime {
+        let tab = &ctx.tabs[idx];
         let vw = (ctx.viewport_w / tab.zoom as f32).max(200.0);
         let vh = (ctx.viewport_h / tab.zoom as f32).max(150.0);
         match JsSession::new(
@@ -1617,6 +1642,19 @@ fn load_html_document_into_tab(
                     st.fetch_cb = Some(fetch_cb);
                 }
 
+                // Progressive First Paint: lay out and emit the server-rendered HTML + CSS
+                // immediately before executing heavy JS bundles, keeping is_loading = true.
+                if ctx.settings.javascript_enabled
+                    && !scripts.is_empty()
+                    && (resolved_url.starts_with("http://") || resolved_url.starts_with("https://"))
+                {
+                    ctx.tabs[idx].is_loading = true;
+                    ctx.tabs[idx].js = Some(session);
+                    relayout_tab(ctx, idx);
+                    emit_sync(ctx, emit, "Rendering...");
+                    session = ctx.tabs[idx].js.take().unwrap();
+                }
+
                 if ctx.settings.javascript_enabled {
                     let net_for_mod = ctx.net.clone();
                     let mod_cache: std::cell::RefCell<HashMap<String, Option<String>>> =
@@ -1648,6 +1686,9 @@ fn load_html_document_into_tab(
                     };
                     let mut deferred_scripts = Vec::new();
                     for sc in scripts {
+                        if js_load_started.elapsed() >= js_load_budget {
+                            break;
+                        }
                         executed_script_nodes.insert(sc.node_id);
                         if sc.is_defer && sc.src.is_some() {
                             deferred_scripts.push(sc);
@@ -1694,6 +1735,9 @@ fn load_html_document_into_tab(
                         }
                     }
                     for sc in deferred_scripts {
+                        if js_load_started.elapsed() >= js_load_budget {
+                            break;
+                        }
                         let nonce = script_nonces.get(&sc.node_id).and_then(|n| n.as_deref());
                         if let Some(src_url) = sc.src
                             && csp_allows_script_with_nonce(
@@ -1721,13 +1765,14 @@ fn load_html_document_into_tab(
                         let _ = session.evaluate(&us.script, &format!("userscript://{}", us.id));
                     }
                 }
-                if ctx.settings.javascript_enabled {
+                if ctx.settings.javascript_enabled && js_load_started.elapsed() < js_load_budget {
                     session.fire_document_ready();
                     session.pump_due_timers();
                 }
+                let tab = &mut ctx.tabs[idx];
                 tab.executed_script_nodes = executed_script_nodes;
                 tab.js = Some(session);
-                if ctx.settings.javascript_enabled {
+                if ctx.settings.javascript_enabled && js_load_started.elapsed() < js_load_budget {
                     execute_pending_dom_scripts(ctx, idx);
                 }
             }
@@ -1744,6 +1789,7 @@ fn load_html_document_into_tab(
         }
     }
 
+    ctx.tabs[idx].is_loading = false;
     relayout_tab(ctx, idx);
 }
 

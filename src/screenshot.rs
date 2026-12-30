@@ -46,6 +46,7 @@ pub fn run_headless_screenshot(options: &LaunchOptions) -> Result<(), String> {
     let mut latest_title = String::new();
     let mut latest_loading = true;
     let mut latest_status_text = String::new();
+    let mut latest_console = Vec::new();
     let mut latest_snap: Option<EngineViewportSnapshot> = None;
     let mut last_gen: u64 = 0;
     let mut last_change = started;
@@ -59,6 +60,7 @@ pub fn run_headless_screenshot(options: &LaunchOptions) -> Result<(), String> {
                 title,
                 is_loading,
                 snapshot,
+                console_logs,
                 status_text,
                 ..
             } = ev
@@ -68,6 +70,7 @@ pub fn run_headless_screenshot(options: &LaunchOptions) -> Result<(), String> {
                 latest_title = title;
                 latest_loading = is_loading;
                 latest_status_text = status_text;
+                latest_console = console_logs;
                 if let Some(snap) = snapshot {
                     if snap.generation != last_gen || latest_snap.is_none() {
                         last_gen = snap.generation;
@@ -150,13 +153,61 @@ pub fn run_headless_screenshot(options: &LaunchOptions) -> Result<(), String> {
         "generation": last_gen,
         "output": out_path.display().to_string(),
     });
+    if std::env::var_os("BORGOR_DUMP_DIAG").is_some() {
+        if let Some(ref snap) = latest_snap {
+            eprintln!(
+                "=== DIAG {} (final={} title={:?} boxes={} runs={} imgs={} gen={}) ===",
+                target_url,
+                latest_url,
+                latest_title,
+                snap.layout.boxes.len(),
+                snap.layout.text_runs.len(),
+                snap.images.len(),
+                last_gen
+            );
+            eprintln!("root_bg={:?} content_size=({}, {})", snap.layout.root_bg, snap.layout.content_width, snap.layout.content_height);
+            for (i, bx) in snap.layout.boxes.iter().take(25).enumerate() {
+                let kdbg = format!("{:?}", bx.kind);
+                let kind_short: String = kdbg.chars().take(16).collect();
+                eprintln!(
+                    "  box[{i}] node={:?} rect=({:.1},{:.1},{:.1}x{:.1}) bg={:?} op={:.2} z={} fixed={} clip={:?} kind={}",
+                    bx.node_id, bx.rect.x, bx.rect.y, bx.rect.width, bx.rect.height,
+                    bx.background, bx.opacity, bx.z_index, bx.is_fixed, bx.clip_rect,
+                    kind_short
+                );
+            }
+            for (i, r) in snap.layout.text_runs.iter().take(12).enumerate() {
+                eprintln!(
+                    "  run[{i}] rect=({:.1},{:.1},{:.1}x{:.1}) col={:?} clip={:?} text={:?}",
+                    r.bounds.x, r.bounds.y, r.bounds.width, r.bounds.height,
+                    r.color, r.clip_rect, r.text.chars().take(60).collect::<String>()
+                );
+            }
+        }
+        for (i, entry) in latest_console.iter().take(25).enumerate() {
+            eprintln!("  console[{i}] {:?}: {}", entry.level, entry.message);
+        }
+    }
+
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{report}");
     let _ = stdout.flush();
+    drop(stdout);
 
-    // Exit immediately via caller without blocking in EngineBackend::drop if a
-    // page's background JS thread is still executing past timeout_ms.
-    std::mem::forget(backend);
+    if status == "timeout" || status == "partial_timeout" || latest_loading {
+        // Avoid hanging in EngineBackend::drop or crashing in SpiderMonkey C++ atexit
+        // static destructors if the background thread is still blocked in network/JS.
+        std::mem::forget(backend);
+        #[cfg(unix)]
+        unsafe {
+            unsafe extern "C" {
+                fn _exit(status: i32) -> !;
+            }
+            _exit(0);
+        }
+    } else {
+        drop(backend);
+    }
 
     Ok(())
 }

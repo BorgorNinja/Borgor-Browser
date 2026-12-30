@@ -122,9 +122,128 @@ unsafe extern "C" fn jq_get_host_defined_global(
     true
 }
 
+thread_local! {
+    static CURRENT_JS_ABORT: RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> =
+        const { RefCell::new(None) };
+}
+
+fn is_current_js_aborted() -> bool {
+    CURRENT_JS_ABORT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    })
+}
+
+unsafe extern "C" fn borgor_js_interrupt_callback(_cx: *mut mozjs::jsapi::JSContext) -> bool {
+    // Returning false cleanly aborts a runaway script via SpiderMonkey's uncatchable interrupt.
+    !is_current_js_aborted()
+}
+
+struct WatchdogInner {
+    deadline: Option<Instant>,
+    shutdown: bool,
+}
+
+#[derive(Clone)]
+struct JsWatchdog {
+    state: Arc<(Mutex<WatchdogInner>, std::sync::Condvar)>,
+    abort: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct WatchdogGuard {
+    watchdog: JsWatchdog,
+    prev_abort: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl JsWatchdog {
+    fn spawn(ts_cx: mozjs::rust::ThreadSafeJSContext) -> (Self, std::thread::JoinHandle<()>) {
+        let state = Arc::new((
+            Mutex::new(WatchdogInner {
+                deadline: None,
+                shutdown: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st_bg = Arc::clone(&state);
+        let ab_bg = Arc::clone(&abort);
+        let handle = std::thread::Builder::new()
+            .name("borgor-js-watchdog".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*st_bg;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                while !guard.shutdown {
+                    if let Some(dl) = guard.deadline {
+                        let now = Instant::now();
+                        if now >= dl {
+                            ab_bg.store(true, std::sync::atomic::Ordering::Release);
+                            ts_cx.request_interrupt_callback();
+                            guard.deadline = None;
+                        } else {
+                            let wait = dl - now;
+                            let (g2, _) = match cv.wait_timeout(guard, wait) {
+                                Ok(r) => r,
+                                Err(p) => p.into_inner(),
+                            };
+                            guard = g2;
+                        }
+                    } else {
+                        guard = match cv.wait(guard) {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                    }
+                }
+            })
+            .expect("spawn borgor-js-watchdog");
+        (Self { state, abort }, handle)
+    }
+
+    fn arm(&self, budget: Duration) -> WatchdogGuard {
+        self.abort.store(false, std::sync::atomic::Ordering::Release);
+        let prev_abort =
+            CURRENT_JS_ABORT.with(|slot| slot.borrow_mut().replace(Arc::clone(&self.abort)));
+        let (lock, cv) = &*self.state;
+        if let Ok(mut g) = lock.lock() {
+            g.deadline = Some(Instant::now() + budget);
+            cv.notify_one();
+        }
+        WatchdogGuard {
+            watchdog: self.clone(),
+            prev_abort,
+        }
+    }
+}
+
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.watchdog.state;
+        if let Ok(mut g) = lock.lock() {
+            g.deadline = None;
+            cv.notify_one();
+        }
+        self.watchdog
+            .abort
+            .store(false, std::sync::atomic::Ordering::Release);
+        let prev = self.prev_abort.take();
+        CURRENT_JS_ABORT.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
 unsafe extern "C" fn jq_run_jobs(cx: *mut mozjs::jsapi::JSContext) {
     unsafe {
-        while mozjs::jsapi::JS::HasRegularMicroTasks(cx) {
+        let mut steps = 0usize;
+        while mozjs::jsapi::JS::HasRegularMicroTasks(cx) && steps < 4096 {
+            if is_current_js_aborted() {
+                break;
+            }
+            steps += 1;
             let next = mozjs::jsapi::JS::DequeueNextRegularMicroTask(cx);
             if next.is_null() {
                 break;
@@ -162,6 +281,22 @@ unsafe extern "C" fn jq_trace_non_gcthing_microtask(
 pub struct JsRuntimeOwner {
     runtime: Rc<RefCell<Runtime>>,
     _job_queue: JobQueueGuard,
+    watchdog: JsWatchdog,
+    watchdog_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for JsRuntimeOwner {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.watchdog.state;
+        if let Ok(mut g) = lock.lock() {
+            g.deadline = None;
+            g.shutdown = true;
+            cv.notify_one();
+        }
+        if let Some(h) = self.watchdog_thread.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 impl JsRuntimeOwner {
@@ -179,6 +314,10 @@ impl JsRuntimeOwner {
                 runtime.cx_no_gc(),
                 queue.cast::<mozjs::jsapi::JS::JobQueue>(),
             );
+            mozjs::rust::wrappers2::JS_AddInterruptCallback(
+                runtime.cx_no_gc(),
+                Some(borgor_js_interrupt_callback),
+            );
             SetModuleLoadHook(runtime.rt(), Some(borgor_module_load_hook));
             SetModuleMetadataHook(runtime.rt(), Some(borgor_module_metadata_hook));
             SetPromiseRejectionTrackerCallback(
@@ -188,9 +327,12 @@ impl JsRuntimeOwner {
             );
             queue
         };
+        let (watchdog, watchdog_thread) = JsWatchdog::spawn(runtime.thread_safe_js_context());
         Self {
             runtime: Rc::new(RefCell::new(runtime)),
             _job_queue: JobQueueGuard(job_queue),
+            watchdog,
+            watchdog_thread: Some(watchdog_thread),
         }
     }
 }
@@ -345,6 +487,7 @@ pub struct JsSession {
     // Field drop order matters: global root MUST drop before runtime!
     global: RootedTraceableBox<Heap<*mut JSObject>>,
     runtime: Rc<RefCell<Runtime>>,
+    watchdog: JsWatchdog,
     shared: Arc<Mutex<JsSharedState>>,
     user_agent: String,
 }
@@ -385,6 +528,7 @@ impl JsSession {
         let mut session = Self {
             global,
             runtime: rt.runtime.clone(),
+            watchdog: rt.watchdog.clone(),
             shared,
             user_agent: user_agent.to_string(),
         };
@@ -525,6 +669,7 @@ impl JsSession {
         if res.is_ok() {
             {
                 let _guard = ActiveStateGuard::enter(self.shared.clone());
+                let _wd = self.watchdog.arm(Duration::from_millis(2500));
                 let mut rt_ref = self.runtime.borrow_mut();
                 unsafe {
                     mozjs::rust::wrappers2::RunJobs(rt_ref.cx());
@@ -538,6 +683,7 @@ impl JsSession {
         self.flush_observers();
         {
             let _guard = ActiveStateGuard::enter(self.shared.clone());
+            let _wd = self.watchdog.arm(Duration::from_millis(2500));
             let mut rt_ref = self.runtime.borrow_mut();
             unsafe {
                 mozjs::rust::wrappers2::RunJobs(rt_ref.cx());
@@ -552,6 +698,7 @@ impl JsSession {
 
     fn evaluate_raw(&mut self, source: &str, filename: &str) -> Result<String, String> {
         let _guard = ActiveStateGuard::enter(self.shared.clone());
+        let _wd = self.watchdog.arm(Duration::from_millis(4500));
         let mut rt_ref = self.runtime.borrow_mut();
         let cx = rt_ref.cx();
         let cname = CString::new(filename).unwrap_or_else(|_| c"script.js".to_owned());
@@ -586,6 +733,8 @@ impl JsSession {
                     } else {
                         base
                     }
+                } else if is_current_js_aborted() {
+                    format!("Script execution timed out in {filename}")
                 } else {
                     "Uncaught JavaScript error".to_string()
                 };
@@ -636,6 +785,7 @@ impl JsSession {
         MOD_LOAD_STACK.with(|s| s.borrow_mut().push((false, None)));
 
         let eval_res = {
+            let _wd = self.watchdog.arm(Duration::from_millis(4500));
             let mut rt_ref = self.runtime.borrow_mut();
             let cx = rt_ref.cx();
             let cname = CString::new(module_url).unwrap_or_else(|_| c"module.js".to_owned());
@@ -684,7 +834,11 @@ impl JsSession {
                         } else {
                             rooted!(&in(cx) let mut rval = UndefinedValue());
                             if !ModuleEvaluate(cx, mod_obj.handle(), rval.handle_mut()) {
-                                Err(take_pending_exception(cx))
+                                if is_current_js_aborted() {
+                                    Err(format!("Module execution timed out in {module_url}"))
+                                } else {
+                                    Err(take_pending_exception(cx))
+                                }
                             } else {
                                 mozjs::rust::wrappers2::RunJobs(cx);
                                 if rval.get().is_object() {
@@ -717,6 +871,7 @@ impl JsSession {
             }
         } else {
             self.flush_observers();
+            let _wd = self.watchdog.arm(Duration::from_millis(2500));
             let mut rt_ref = self.runtime.borrow_mut();
             unsafe {
                 mozjs::rust::wrappers2::RunJobs(rt_ref.cx());
@@ -1352,6 +1507,14 @@ unsafe fn js_value_to_string(cx: &mut JSContext, val: Handle<'_, Value>) -> Stri
         return "null".to_string();
     }
     let js = unsafe { mozjs::rust::ToString(cx, val) };
+    if js.is_null() {
+        unsafe {
+            if mozjs::jsapi::JS_IsExceptionPending(cx.raw_cx()) {
+                JS_ClearPendingException(cx);
+            }
+        }
+        return String::new();
+    }
     rooted!(&in(cx) let rooted_str = js);
     let mut out = String::new();
     thread_local! {
@@ -2852,6 +3015,70 @@ mod tests {
             .unwrap(),
             "true:true:true:true"
         );
+
+        assert_eq!(
+            js.evaluate(
+                r##"
+                const a = document.createElement("meta");
+                a.setAttribute("name", "description");
+                a.setAttribute("content", "hello");
+                const b = document.createElement("meta");
+                b.setAttribute("name", "description");
+                b.setAttribute("content", "hello");
+                const c = document.createElement("meta");
+                c.setAttribute("name", "description");
+                c.setAttribute("content", "different");
+                const eqOk = a.isEqualNode(b) === true && a.isEqualNode(c) === false && a.isSameNode(a) === true && a.isSameNode(b) === false;
+
+                const txt = document.createTextNode("hi");
+                const matchesOk = txt.matches(".foo") === false;
+
+                const listOk = typeof document.querySelectorAll("div").item === "function"
+                    && typeof document.getElementsByTagName("body").item === "function"
+                    && typeof document.body.childNodes.item === "function"
+                    && typeof document.children.item === "function"
+                    && document.getElementsByTagName("body").item(0) === document.body;
+
+                const cssSupOk = CSS.supports("display", "flex") === true
+                    && CSS.supports("display", "grid") === true
+                    && CSS.supports("position", "sticky") === true
+                    && CSS.supports("--brand", "#fff") === true
+                    && CSS.supports("(display: grid) and (gap: 1rem)") === true
+                    && CSS.supports("not (display: bogus-xyz)") === true
+                    && CSS.supports("display", "bogus-xyz") === false
+                    && CSS.supports("bogus-prop", "1") === false;
+
+                const workerOk = typeof Worker === "function" && typeof SharedWorker === "function"
+                    && typeof WebAssembly.instantiateStreaming === "function"
+                    && typeof WebAssembly.compileStreaming === "function";
+
+                const attrNode = a.getAttributeNode("content");
+                a.removeAttributeNode(attrNode);
+                const attrOk = attrNode !== null && attrNode.value === "hello" && a.getAttribute("content") === null;
+
+                const rect = new DOMRect(10, 20, 100, 50);
+                const geomSwOk = rect.right === 110 && rect.bottom === 70
+                    && typeof postMessage === "function"
+                    && typeof FileList === "function"
+                    && typeof ServiceWorkerRegistration === "function"
+                    && typeof navigator.serviceWorker === "object";
+
+                [eqOk, matchesOk, listOk, cssSupOk, workerOk, attrOk, geomSwOk].join(":")
+                "##,
+                "web_compat_2.js",
+            )
+            .unwrap(),
+            "true:true:true:true:true:true:true"
+        );
+
+        // Regression test for wix.com SIGSEGV: returning a Symbol or throwing toString()
+        // must never dereference a null JSString* inside js_value_to_string.
+        let sym_res = js.evaluate("Symbol('safe')", "sym_safe.js").unwrap();
+        assert!(sym_res.is_empty());
+        let throw_to_str = js
+            .evaluate("({ toString() { throw new Error('boom'); } })", "throw_tostr.js")
+            .unwrap();
+        assert!(throw_to_str.is_empty());
 
         {
             let state = js.state();

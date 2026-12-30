@@ -72,8 +72,14 @@ pre, search, summary, ul {
 head, meta, link, title, style, script, noscript, source, track, param {
     display: none;
 }
-template, [hidden] {
+template, [hidden], dialog:not([open]) {
     display: none !important;
+}
+[popover] {
+    display: none;
+}
+details:not([open]) > :not(summary) {
+    display: none;
 }
 html {
     font-size: 16px;
@@ -2685,5 +2691,28 @@ mod tests {
 
         let sel = styled.get(doc.get_element_by_id("sel").unwrap()).unwrap();
         assert!(sel.appearance_none());
+    }
+
+    #[test]
+    fn ua_hides_closed_dialog_popover_and_details() {
+        let html = r#"<html><body>
+            <dialog id="closed-dlg">Hidden Modal</dialog>
+            <dialog id="open-dlg" open>Visible Modal</dialog>
+            <div id="pop" popover>Hidden Popover</div>
+            <div id="hid" hidden>Hidden Attr</div>
+            <details id="det">
+                <summary id="sum">Summary</summary>
+                <p id="det-body">Collapsed detail</p>
+            </details>
+        </body></html>"#;
+        let doc = Document::parse_html(html, "https://example.com");
+        let styled = StyledDocument::compute(&doc, &[], &StyleConfig::default());
+
+        assert!(styled.get(doc.get_element_by_id("closed-dlg").unwrap()).unwrap().is_display_none());
+        assert!(!styled.get(doc.get_element_by_id("open-dlg").unwrap()).unwrap().is_display_none());
+        assert!(styled.get(doc.get_element_by_id("pop").unwrap()).unwrap().is_display_none());
+        assert!(styled.get(doc.get_element_by_id("hid").unwrap()).unwrap().is_display_none());
+        assert!(!styled.get(doc.get_element_by_id("sum").unwrap()).unwrap().is_display_none());
+        assert!(styled.get(doc.get_element_by_id("det-body").unwrap()).unwrap().is_display_none());
     }
 }

@@ -207,6 +207,7 @@ struct InlineParagraph {
     spans: Vec<InlineSpan>,
     align: TextAlignMode,
     nowrap: bool,
+    preserve_trailing_ws: bool,
     layout: Option<Layout<TextBrush>>,
     last_break_width: Option<f32>,
 }
@@ -717,6 +718,51 @@ impl LayoutEngine {
             taffy.new_leaf(taffy::Style::default()).unwrap()
         };
 
+        // CSS Initial Containing Block: resolve percentage heights on <html> (and
+        // direct <body> child when <html> has auto height) against viewport height `vh`
+        // so full-viewport web apps (`html, body, #root { height: 100%; overflow: hidden }`)
+        // do not collapse to 0px under MaxContent scrollable layout.
+        let resolve_pct_h = |raw: taffy::CompactLength| -> Option<f32> {
+            if raw.tag() == taffy::CompactLength::PERCENT_TAG {
+                Some(vh * raw.value())
+            } else {
+                None
+            }
+        };
+        if let Ok(mut root_st) = taffy.style(taffy_root).cloned() {
+            let mut root_changed = false;
+            if let Some(h) = resolve_pct_h(root_st.size.height.into_raw()) {
+                root_st.size.height = taffy::Dimension::length(h);
+                root_changed = true;
+            }
+            if let Some(h) = resolve_pct_h(root_st.min_size.height.into_raw()) {
+                root_st.min_size.height = taffy::LengthPercentageAuto::length(h);
+                root_changed = true;
+            }
+            if root_changed {
+                let _ = taffy.set_style(taffy_root, root_st);
+            } else if root_st.size.height == taffy::Dimension::AUTO
+                && let Ok(root_children) = taffy.children(taffy_root)
+            {
+                for cid in root_children {
+                    if let Ok(mut cst) = taffy.style(cid).cloned() {
+                        let mut c_changed = false;
+                        if let Some(h) = resolve_pct_h(cst.size.height.into_raw()) {
+                            cst.size.height = taffy::Dimension::length(h);
+                            c_changed = true;
+                        }
+                        if let Some(h) = resolve_pct_h(cst.min_size.height.into_raw()) {
+                            cst.min_size.height = taffy::LengthPercentageAuto::length(h);
+                            c_changed = true;
+                        }
+                        if c_changed {
+                            let _ = taffy.set_style(cid, cst);
+                        }
+                    }
+                }
+            }
+        }
+
         let _ = taffy.compute_layout_with_measure(
             taffy_root,
             Size {
@@ -765,6 +811,7 @@ impl LayoutEngine {
             None,
             false,
             false,
+            1.0,
             0,
             None,
             &[],
@@ -1088,8 +1135,9 @@ fn build_taffy_element(
     let flush_inline_to_row = |buf: &mut InlineAccumulator,
                                row_items: &mut Vec<taffy::NodeId>,
                                taffy: &mut CalcTaffyTree<LayoutNodeContext>,
-                               trim_blank: bool| {
-        if let Some(para) = buf.take_paragraph() {
+                               trim_blank: bool,
+                               keep_trailing_ws: bool| {
+        if let Some(para) = buf.take_paragraph_ex(keep_trailing_ws) {
             if trim_blank && para.text.trim().is_empty() {
                 return;
             }
@@ -1111,6 +1159,7 @@ fn build_taffy_element(
                             taffy: &mut CalcTaffyTree<LayoutNodeContext>| {
         if row_items.is_empty() {
             *row_has_shrink_ib = false;
+            buf.preserve_leading_ws = false;
             if let Some(para) = buf.take_paragraph() {
                 let pstyle = taffy::Style {
                     display: taffy::Display::Block,
@@ -1124,7 +1173,8 @@ fn build_taffy_element(
             }
             return;
         }
-        flush_inline_to_row(buf, row_items, taffy, true);
+        flush_inline_to_row(buf, row_items, taffy, true, false);
+        buf.preserve_leading_ws = false;
         let has_shrink_ib = *row_has_shrink_ib;
         *row_has_shrink_ib = false;
         if row_items.len() == 1 && row_justify == taffy::JustifyContent::NORMAL && !has_shrink_ib {
@@ -1176,7 +1226,8 @@ fn build_taffy_element(
             && (pseudo.style.is_inline_block() || pseudo.style.is_inline())
             && pseudo.style.taffy.position != taffy::Position::Absolute
         {
-            flush_inline_to_row(buf, row_items, taffy, true);
+            let row_empty = row_items.is_empty();
+            flush_inline_to_row(buf, row_items, taffy, row_empty, true);
             if let Some(pid) =
                 build_pseudo_taffy_node(pseudo, el_id, is_before, link_href.clone(), taffy)
             {
@@ -1186,6 +1237,7 @@ fn build_taffy_element(
                     *row_has_shrink_ib = true;
                 }
                 row_items.push(pid);
+                buf.preserve_leading_ws = true;
             }
         } else {
             flush_inline_row(buf, row_items, row_has_shrink_ib, blocks, taffy);
@@ -1291,7 +1343,14 @@ fn build_taffy_element(
                     && cstyle.float_side() == taffy::Float::None
                     && (cstyle.is_inline_block() || cstyle.is_inline())
                 {
-                    flush_inline_to_row(&mut inline_buf, &mut inline_row_items, taffy, true);
+                    let row_empty = inline_row_items.is_empty();
+                    flush_inline_to_row(
+                        &mut inline_buf,
+                        &mut inline_row_items,
+                        taffy,
+                        row_empty,
+                        true,
+                    );
                     if let Some(cid) = build_taffy_element(
                         doc,
                         styled,
@@ -1308,6 +1367,7 @@ fn build_taffy_element(
                             inline_row_has_shrink_ib = true;
                         }
                         inline_row_items.push(cid);
+                        inline_buf.preserve_leading_ws = true;
                     }
                 } else {
                     flush_inline_row(
@@ -2300,6 +2360,7 @@ struct InlineAccumulator {
     spans: Vec<InlineSpan>,
     align: TextAlignMode,
     nowrap: bool,
+    preserve_leading_ws: bool,
 }
 
 impl InlineAccumulator {
@@ -2309,6 +2370,7 @@ impl InlineAccumulator {
             spans: Vec::new(),
             align: container_style.text_align_mode(),
             nowrap: container_style.white_space_nowrap(),
+            preserve_leading_ws: false,
         }
     }
 
@@ -2321,13 +2383,20 @@ impl InlineAccumulator {
     ) {
         let mut s = chunk;
         if self.text.is_empty() {
-            s = s.trim_start_matches(' ');
+            if !self.preserve_leading_ws {
+                s = s.trim_start_matches(' ');
+            } else if s.starts_with(' ') {
+                let after = s.trim_start_matches(' ');
+                let keep_start = s.len() - after.len() - 1;
+                s = &s[keep_start..];
+            }
         } else if self.text.ends_with(' ') && s.starts_with(' ') {
             s = &s[1..];
         }
         if s.is_empty() {
             return;
         }
+        self.preserve_leading_ws = false;
         let start = self.text.len();
         self.text.push_str(s);
         let end = self.text.len();
@@ -2350,11 +2419,17 @@ impl InlineAccumulator {
     }
 
     fn take_paragraph(&mut self) -> Option<InlineParagraph> {
-        let trimmed_end = self.text.trim_end_matches(' ').len();
-        self.text.truncate(trimmed_end);
-        for sp in &mut self.spans {
-            if sp.end > trimmed_end {
-                sp.end = trimmed_end;
+        self.take_paragraph_ex(false)
+    }
+
+    fn take_paragraph_ex(&mut self, preserve_trailing_ws: bool) -> Option<InlineParagraph> {
+        if !preserve_trailing_ws {
+            let trimmed_end = self.text.trim_end_matches(' ').len();
+            self.text.truncate(trimmed_end);
+            for sp in &mut self.spans {
+                if sp.end > trimmed_end {
+                    sp.end = trimmed_end;
+                }
             }
         }
         self.spans.retain(|sp| sp.start < sp.end);
@@ -2362,6 +2437,7 @@ impl InlineAccumulator {
             self.spans.clear();
             return None;
         }
+        let has_trailing_ws = preserve_trailing_ws && self.text.ends_with(' ');
         let text = std::mem::take(&mut self.text);
         let spans = std::mem::take(&mut self.spans);
         Some(InlineParagraph {
@@ -2369,6 +2445,7 @@ impl InlineAccumulator {
             spans,
             align: self.align,
             nowrap: self.nowrap,
+            preserve_trailing_ws: has_trailing_ws,
             layout: None,
             last_break_width: None,
         })
@@ -2508,8 +2585,17 @@ fn measure_leaf(
             };
             build_parley_layout(para, width_constraint, font_cx, layout_cx);
             let layout = para.layout.as_ref().unwrap();
+            let measured_w = if para.preserve_trailing_ws {
+                let fw = layout.full_width().ceil();
+                match width_constraint {
+                    Some(wc) => fw.min(wc.ceil()),
+                    None => fw,
+                }
+            } else {
+                layout.width().ceil()
+            };
             taffy::geometry::Size {
-                width: known_dimensions.width.unwrap_or_else(|| layout.width().ceil()),
+                width: known_dimensions.width.unwrap_or(measured_w),
                 height: known_dimensions.height.unwrap_or_else(|| layout.height().ceil()),
             }
         }
@@ -2561,6 +2647,7 @@ fn collect_layout_results(
     parent_content_right: Option<f32>,
     ancestor_fixed: bool,
     ancestor_hidden: bool,
+    parent_opacity: f32,
     parent_z: i32,
     clip_rect: Option<LayoutRect>,
     clip_chain: &[ClipRegion],
@@ -2578,6 +2665,7 @@ fn collect_layout_results(
     let mut abs_y = origin_y + layout.location.y;
     let mut is_fixed = ancestor_fixed;
     let mut is_hidden = ancestor_hidden;
+    let mut effective_opacity = parent_opacity;
     let mut self_overflow_hidden = false;
     let mut self_radii = [0.0f32; 4];
     let mut effective_z = parent_z;
@@ -2625,6 +2713,7 @@ fn collect_layout_results(
         }
         is_fixed |= own_fixed;
         is_hidden = nstyle.visibility_hidden();
+        effective_opacity = (parent_opacity * nstyle.opacity()).clamp(0.0, 1.0);
         self_overflow_hidden = nstyle.overflow_hidden();
         self_radii = nstyle.border_radii(layout.size.width, layout.size.height);
         let own_z = nstyle.z_index();
@@ -2636,6 +2725,7 @@ fn collect_layout_results(
         abs_y += ty;
     }
 
+    let is_invisible = is_hidden || effective_opacity <= 0.001;
     let rect = LayoutRect::new(abs_x, abs_y, layout.size.width, layout.size.height);
     if let Some(LayoutNodeContext::Element { dom_id, .. }) = taffy.get_node_context(taffy_id) {
         out.node_rects.insert(*dom_id, rect);
@@ -2658,7 +2748,7 @@ fn collect_layout_results(
 
     // Re-align non-left InlineText across its full resolved container width before emitting glyphs
     let mut inline_align_w = layout.size.width;
-    if !is_hidden
+    if !is_invisible
         && let Some(LayoutNodeContext::InlineText(para)) = taffy.get_node_context_mut(taffy_id)
     {
         if para.align != TextAlignMode::Left
@@ -2674,7 +2764,7 @@ fn collect_layout_results(
         }
     }
 
-    if !is_hidden
+    if !is_invisible
         && let Some(ctx) = taffy.get_node_context(taffy_id)
     {
         match ctx {
@@ -2760,7 +2850,7 @@ fn collect_layout_results(
                             object_fit: nstyle.object_fit(),
                             object_position: nstyle.object_position(),
                             box_shadows: nstyle.box_shadows(),
-                            opacity: nstyle.opacity(),
+                            opacity: effective_opacity,
                             overflow_hidden: nstyle.overflow_hidden(),
                             clip_rect: effective_clip,
                             clip_chain: effective_chain.clone(),
@@ -2827,6 +2917,17 @@ fn collect_layout_results(
                     } else {
                         nstyle.background_radial_gradient()
                     };
+                    // CSS 2.2 Appendix E: the root <html> and <body> canvas backgrounds paint
+                    // behind negative z-index descendants in the root stacking context.
+                    let is_canvas_root = matches!(
+                        doc.node(*dom_id).as_element().map(|e| e.tag_name.as_str()),
+                        Some("html" | "body")
+                    );
+                    let box_z = if is_canvas_root && effective_z == 0 && !is_fixed {
+                        i32::MIN
+                    } else {
+                        effective_z
+                    };
                     let box_order = *next_order;
                     *next_order += 1;
                     out.boxes.push(LayoutBox {
@@ -2863,12 +2964,12 @@ fn collect_layout_results(
                         object_fit: nstyle.object_fit(),
                         object_position: nstyle.object_position(),
                         box_shadows: nstyle.box_shadows(),
-                        opacity: nstyle.opacity(),
+                        opacity: effective_opacity,
                         overflow_hidden: nstyle.overflow_hidden(),
                         clip_rect: effective_clip,
                         clip_chain: effective_chain.clone(),
                         is_fixed,
-                        z_index: effective_z,
+                        z_index: box_z,
                         paint_order: box_order,
                         link_href: link_href.clone(),
                         kind: kind.clone(),
@@ -2923,6 +3024,12 @@ fn collect_layout_results(
                                 }
                                 if is_placeholder {
                                     fg.a = ((fg.a as f32) * 0.55) as u8;
+                                }
+                                if effective_opacity < 0.999 {
+                                    fg.a = ((fg.a as f32) * effective_opacity)
+                                        .round()
+                                        .clamp(0.0, 255.0)
+                                        as u8;
                                 }
                                 let brush = TextBrush {
                                     color: fg,
@@ -3139,6 +3246,13 @@ fn collect_layout_results(
 
                                 let text_order = *next_order;
                                 *next_order += 1;
+                                let mut text_color = brush.color;
+                                if effective_opacity < 0.999 {
+                                    text_color.a = ((text_color.a as f32) * effective_opacity)
+                                        .round()
+                                        .clamp(0.0, 255.0)
+                                        as u8;
+                                }
                                 out.text_runs.push(PositionedTextRun {
                                     node_id,
                                     text: slice.to_string(),
@@ -3147,7 +3261,7 @@ fn collect_layout_results(
                                     font_asset_idx,
                                     font_size: run.font_size(),
                                     normalized_coords: run.normalized_coords().to_vec(),
-                                    color: brush.color,
+                                    color: text_color,
                                     underline: brush.underline,
                                     strikethrough: brush.strikethrough,
                                     is_fixed,
@@ -3191,6 +3305,7 @@ fn collect_layout_results(
                 child_content_right,
                 is_fixed,
                 is_hidden,
+                effective_opacity,
                 effective_z,
                 next_clip,
                 &next_chain,
@@ -3641,6 +3756,102 @@ mod tests {
             "GitHub caret must sit inline right of text: text={:?}, caret={:?}",
             gh_text.bounds,
             gh_caret.rect
+        );
+    }
+
+    #[test]
+    fn resolves_root_percent_height_opacity_canvas_z_and_inline_block_spaces() {
+        // 1. Full-viewport 100% height app should not collapse to 0px under overflow: hidden
+        let html_vh = r#"<html><head><style>
+            html, body { height: 100%; margin: 0; }
+            #root { height: 100%; overflow: hidden; background: #18181b; }
+        </style></head><body><div id="root"><p>Live Stream</p></div></body></html>"#;
+        let doc_vh = Document::parse_html(html_vh, "https://example.com");
+        let (css_vh, _) = doc_vh.collect_stylesheets();
+        let css_vh_refs: Vec<&str> = css_vh.iter().map(String::as_str).collect();
+        let styled_vh = StyledDocument::compute(&doc_vh, &css_vh_refs, &StyleConfig::default());
+        let layout_vh = LayoutDocument::build(&doc_vh, &styled_vh, &HashMap::new(), 1280.0, 720.0);
+        let root_id = doc_vh.get_element_by_id("root").unwrap();
+        let root_box = layout_vh.boxes.iter().find(|b| b.node_id == root_id).unwrap();
+        assert!(
+            (root_box.rect.height - 720.0).abs() < 1.0,
+            "root height:100% should resolve to viewport 720px, got {:?}",
+            root_box.rect
+        );
+
+        // 2. CSS 2.2 Appendix E: negative z-index hero paints on top of <body> background
+        // 3. Ancestor opacity: 0 hides child boxes and text; opacity: 0.5 propagates
+        // 4. Inline spaces around inline-block siblings are preserved
+        let html = r#"<html><head><style>
+            body { background: #ffffff; margin: 0; }
+            #hero-bg { position: relative; z-index: -10; width: 400px; height: 200px; background: #7360f2; }
+            #ghost { opacity: 0; }
+            #ghost-child { width: 40px; height: 40px; background: #000000; }
+            #half { opacity: 0.5; }
+            #half-child { width: 40px; height: 40px; background: #ff0000; }
+            .pill { display: inline-block; }
+        </style></head><body id="pg-body">
+            <div id="hero-bg">Hero</div>
+            <div id="ghost"><div id="ghost-child">Hidden Text</div></div>
+            <div id="half"><div id="half-child">Half</div></div>
+            <p id="sentence">and <span class="pill">agents</span> in <span class="pill">channels</span></p>
+        </body></html>"#;
+        let doc = Document::parse_html(html, "https://example.com");
+        let (css, _) = doc.collect_stylesheets();
+        let css_refs: Vec<&str> = css.iter().map(String::as_str).collect();
+        let styled = StyledDocument::compute(&doc, &css_refs, &StyleConfig::default());
+        let layout = LayoutDocument::build(&doc, &styled, &HashMap::new(), 1280.0, 720.0);
+
+        let body_id = doc.get_element_by_id("pg-body").unwrap();
+        let hero_id = doc.get_element_by_id("hero-bg").unwrap();
+        let body_idx = layout.boxes.iter().position(|b| b.node_id == body_id).unwrap();
+        let hero_idx = layout.boxes.iter().position(|b| b.node_id == hero_id).unwrap();
+        assert!(
+            hero_idx > body_idx,
+            "z-index:-10 hero must paint after body canvas background (body_idx={body_idx}, hero_idx={hero_idx})"
+        );
+
+        let ghost_child = doc.get_element_by_id("ghost-child").unwrap();
+        assert!(
+            !layout.boxes.iter().any(|b| b.node_id == ghost_child),
+            "opacity:0 ancestor must hide child boxes"
+        );
+        assert!(
+            !layout.text_runs.iter().any(|t| t.text.contains("Hidden Text")),
+            "opacity:0 ancestor must hide child text"
+        );
+
+        let half_child = doc.get_element_by_id("half-child").unwrap();
+        let half_box = layout.boxes.iter().find(|b| b.node_id == half_child).unwrap();
+        assert!(
+            (half_box.opacity - 0.5).abs() < 0.01,
+            "opacity:0.5 must propagate to child box, got {}",
+            half_box.opacity
+        );
+
+        let and_run = layout.text_runs.iter().find(|r| r.text.contains("and")).unwrap();
+        let agents_run = layout.text_runs.iter().find(|r| r.text.contains("agents")).unwrap();
+        let in_run = layout.text_runs.iter().find(|r| r.text.trim() == "in").unwrap();
+        let channels_run = layout.text_runs.iter().find(|r| r.text.contains("channels")).unwrap();
+        assert!(and_run.text.ends_with(' '), "expected trailing space on 'and ': {:?}", and_run.text);
+        assert!(in_run.text.starts_with(' ') && in_run.text.ends_with(' '), "expected spaces on ' in ': {:?}", in_run.text);
+        let d_end = and_run.glyphs[2].x + and_run.glyphs[2].advance;
+        assert!(
+            agents_run.bounds.x > d_end + 3.0,
+            "expected visual space between 'and' (end={d_end}) and 'agents' (x={})",
+            agents_run.bounds.x
+        );
+        let agents_end = agents_run.bounds.x + agents_run.bounds.width;
+        let i_start = in_run.glyphs[1].x;
+        assert!(
+            i_start > agents_end + 3.0,
+            "expected visual space between 'agents' (end={agents_end}) and 'in' (i_x={i_start})"
+        );
+        let n_end = in_run.glyphs[2].x + in_run.glyphs[2].advance;
+        assert!(
+            channels_run.bounds.x > n_end + 3.0,
+            "expected visual space between 'in' (end={n_end}) and 'channels' (x={})",
+            channels_run.bounds.x
         );
     }
 }
